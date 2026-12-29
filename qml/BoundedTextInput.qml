@@ -7,7 +7,7 @@ TextEdit {
     id: control
 
     property string placeholderText: ""
-    property color placeholderTextColor: "#666666"
+    property color placeholderTextColor: "#787878"
     property int maxLength: 300
     property int maxPasteBytes: 4096
     property string pasteNotice: ""
@@ -20,9 +20,25 @@ TextEdit {
     selectByMouse: true
     clip: true
 
+    function utf8ByteLength(str) {
+        var bytes = 0
+        for (var i = 0; i < str.length; i++) {
+            var code = str.charCodeAt(i)
+            if (code < 0x80) bytes += 1
+            else if (code < 0x800) bytes += 2
+            else if (code >= 0xd800 && code <= 0xdbff) {
+                bytes += 4
+                i += 1
+            } else {
+                bytes += 3
+            }
+        }
+        return bytes
+    }
+
     function insertCleanText(raw) {
         if (readOnly) return;
-        var clean = String(raw || "").replace(/\u0000/g, "");
+        var clean = String(raw || "").replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f\u200b-\u200f\u202a-\u202e\u2066-\u2069\ufeff]/g, "");
         if (!multiline) {
             clean = clean.replace(/[\r\n\t\v\f]/g, " ");
         }
@@ -66,7 +82,7 @@ TextEdit {
                     pasteProcess.running = false;
                     return;
                 }
-                pasteProcess.collectedBytes += chunk.length;
+                pasteProcess.collectedBytes += control.utf8ByteLength(String(chunk || ""));
                 if (pasteProcess.collectedBytes > control.maxPasteBytes) {
                     pasteProcess.overflowed = true;
                     pasteProcess.running = false;

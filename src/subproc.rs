@@ -17,7 +17,7 @@ const POLLERR: i16 = 0x0008;
 
 const F_GETFL: i32 = 3;
 const F_SETFL: i32 = 4;
-const O_NONBLOCK: i32 = 2048; // 0o4000 on Linux
+const O_NONBLOCK: i32 = 2048; // 0o4000 on Linux x86_64 and aarch64
 
 extern "C" {
     fn poll(fds: *mut PollFd, nfds: usize, timeout: i32) -> i32;
@@ -27,12 +27,12 @@ extern "C" {
 
 pub fn reap_process_group(child: &mut std::process::Child, pid: i32) {
     if pid > 1 {
-        // SAFETY: kill(-pid, 15) sends SIGTERM to the process group with valid PID.
+        // SAFETY: kill(-pid, 15) sends SIGTERM to the isolated process group leader PID.
         unsafe {
             kill(-pid, 15);
         }
         std::thread::sleep(Duration::from_millis(5));
-        // SAFETY: kill(-pid, 9) sends SIGKILL to the process group with valid PID to eliminate stubborn processes.
+        // SAFETY: kill(-pid, 9) sends SIGKILL to eliminate stubborn descendants in the group.
         unsafe {
             kill(-pid, 9);
         }
@@ -81,11 +81,11 @@ pub fn run_cmd_bounded(
     cmd.process_group(0);
 
     let mut child = cmd.spawn().ok()?;
-    let pid = child.id() as i32;
+    let pid = i32::try_from(child.id()).ok().unwrap_or(0);
     let mut stdout = child.stdout.take()?;
     let raw_fd = stdout.as_raw_fd();
 
-    // SAFETY: F_GETFL and F_SETFL are standard POSIX fcntl operations on a valid pipe file descriptor.
+    // SAFETY: F_GETFL and F_SETFL are standard POSIX fcntl operations on a valid pipe descriptor.
     unsafe {
         let flags = fcntl(raw_fd, F_GETFL, 0);
         if flags >= 0 {
@@ -135,10 +135,10 @@ pub fn run_cmd_bounded(
         }
 
         let remaining = deadline.saturating_duration_since(Instant::now());
-        let wait_ms = (remaining.as_millis().min(50)) as i32;
-        if wait_ms <= 0 {
+        if remaining.is_zero() {
             break;
         }
+        let wait_ms = (remaining.as_millis().clamp(1, 50)) as i32;
 
         let mut pfd = PollFd {
             fd: raw_fd,
@@ -146,7 +146,7 @@ pub fn run_cmd_bounded(
             revents: 0,
         };
 
-        // SAFETY: poll with 1 descriptor, stack-allocated, valid timeout.
+        // SAFETY: poll with 1 stack-allocated descriptor and bounded timeout.
         let pret = unsafe { poll(&mut pfd, 1, wait_ms) };
         if pret < 0 {
             let err = std::io::Error::last_os_error();
@@ -250,6 +250,13 @@ mod tests {
             deadline,
             50,
         );
+        assert!(out.is_none());
+    }
+
+    #[test]
+    fn test_run_cmd_bounded_nonzero_exit() {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let out = run_cmd_bounded("/bin/sh", &["-c", "echo fail; exit 2"], &[], deadline, 1024);
         assert!(out.is_none());
     }
 }

@@ -9,19 +9,33 @@ fi
 
 # Re-exec through fixed trusted shell under sanitized environment (/usr/bin/env -i)
 if [ "${OMANEWS_SECURE_ENV:-0}" != "1" ]; then
+    UID_NUM="$(/usr/bin/id -u 2>/dev/null || true)"
+    DEFAULT_RUNTIME_DIR=""
+    if [ -n "${UID_NUM}" ]; then
+        DEFAULT_RUNTIME_DIR="/run/user/${UID_NUM}"
+    fi
+    HOME_VAL="${HOME:-}"
     exec /usr/bin/env -i \
-        PATH="/usr/bin:/bin:${HOME}/.local/bin:${HOME}/.cargo/bin" \
-        HOME="${HOME}" \
+        PATH="/usr/bin:/bin${HOME_VAL:+:${HOME_VAL}/.local/bin:${HOME_VAL}/.cargo/bin}" \
+        HOME="${HOME_VAL}" \
         USER="${USER:-$(/usr/bin/id -un 2>/dev/null || echo "user")}" \
+        OMARCHY_PATH="${OMARCHY_PATH:-}" \
+        XDG_STATE_HOME="${XDG_STATE_HOME:-${HOME_VAL:+${HOME_VAL}/.local/state}}" \
+        XDG_DATA_HOME="${XDG_DATA_HOME:-${HOME_VAL:+${HOME_VAL}/.local/share}}" \
+        XDG_CONFIG_HOME="${XDG_CONFIG_HOME:-${HOME_VAL:+${HOME_VAL}/.config}}" \
+        XDG_CACHE_HOME="${XDG_CACHE_HOME:-${HOME_VAL:+${HOME_VAL}/.cache}}" \
+        XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-${DEFAULT_RUNTIME_DIR}}" \
+        WAYLAND_DISPLAY="${WAYLAND_DISPLAY:-}" \
+        DISPLAY="${DISPLAY:-}" \
+        DBUS_SESSION_BUS_ADDRESS="${DBUS_SESSION_BUS_ADDRESS:-}" \
+        XDG_CURRENT_DESKTOP="${XDG_CURRENT_DESKTOP:-}" \
+        XDG_SESSION_TYPE="${XDG_SESSION_TYPE:-}" \
+        HYPRLAND_INSTANCE_SIGNATURE="${HYPRLAND_INSTANCE_SIGNATURE:-}" \
+        QT_QPA_PLATFORM="${QT_QPA_PLATFORM:-}" \
         LANG="${LANG:-C.UTF-8}" \
         LC_ALL="${LC_ALL:-C.UTF-8}" \
-        DISPLAY="${DISPLAY:-}" \
-        WAYLAND_DISPLAY="${WAYLAND_DISPLAY:-}" \
-        XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(/usr/bin/id -u 2>/dev/null || echo 1000)}" \
-        XDG_CONFIG_HOME="${XDG_CONFIG_HOME:-${HOME}/.config}" \
-        XDG_CACHE_HOME="${XDG_CACHE_HOME:-${HOME}/.cache}" \
         OMANEWS_SECURE_ENV=1 \
-        /bin/bash -p "$0" "$@"
+        /bin/bash -p -- "$0" "$@"
 fi
 
 # Reject unexpected build and loader controls
@@ -32,7 +46,16 @@ for var in LD_PRELOAD LD_LIBRARY_PATH RUSTC_WRAPPER CARGO_BUILD_RUSTC_WRAPPER RU
     fi
 done
 
-DIR="$(cd "$(/usr/bin/dirname "$(/usr/bin/realpath "${BASH_SOURCE[0]}")")" && /usr/bin/pwd)"
+DIR="$(cd -- "$(/usr/bin/dirname -- "$(/usr/bin/realpath -- "${BASH_SOURCE[0]}")")" && /usr/bin/pwd)"
+QML_SHELL="${DIR}/qml/shell.qml"
+
+# Resolve trusted omarchy-shell binary
+OMARCHY_SHELL_BIN=""
+if [[ -x /usr/bin/omarchy-shell ]]; then
+    OMARCHY_SHELL_BIN="/usr/bin/omarchy-shell"
+elif [[ -n "${OMARCHY_PATH:-}" && "${OMARCHY_PATH}" == /* && "${OMARCHY_PATH}" != *..* && -x "${OMARCHY_PATH}/bin/omarchy-shell" ]]; then
+    OMARCHY_SHELL_BIN="${OMARCHY_PATH}/bin/omarchy-shell"
+fi
 
 # Resolve trusted quickshell binary
 QUICKSHELL_BIN=""
@@ -40,30 +63,46 @@ if [[ -x /usr/bin/quickshell ]]; then
     QUICKSHELL_BIN="/usr/bin/quickshell"
 elif [[ -x /usr/local/bin/quickshell ]]; then
     QUICKSHELL_BIN="/usr/local/bin/quickshell"
-elif [[ -x "${HOME}/.local/bin/quickshell" ]]; then
+elif [[ -n "${HOME:-}" && -x "${HOME}/.local/bin/quickshell" ]]; then
     QUICKSHELL_BIN="${HOME}/.local/bin/quickshell"
 fi
 
-# Prefer native Quickshell standalone UI if available
-if [[ "${1:-}" != "--cli" && -n "${QUICKSHELL_BIN}" ]]; then
-    if "${QUICKSHELL_BIN}" ipc call ozdil.omacom-news toggle >/dev/null 2>&1; then
-        exit 0
-    fi
-    QML_SHELL="${DIR}/qml/shell.qml"
-    if [[ -f "${QML_SHELL}" ]]; then
-        exec "${QUICKSHELL_BIN}" -p "${QML_SHELL}"
-    fi
+MODE="default"
+if [[ "${1:-}" == "--standalone" ]]; then
+    MODE="standalone"
+    shift
+elif [[ "${1:-}" == "--cli" ]]; then
+    MODE="cli"
+    shift
 fi
 
-if [[ "${1:-}" == "--cli" ]]; then
-    shift
+if [[ "${MODE}" == "default" ]]; then
+    if [[ -n "${OMARCHY_SHELL_BIN}" ]]; then
+        if "${OMARCHY_SHELL_BIN}" ozdil.omacom-news toggle >/dev/null 2>&1; then
+            exit 0
+        fi
+    fi
+    if [[ -n "${QUICKSHELL_BIN}" ]]; then
+        if "${QUICKSHELL_BIN}" ipc call ozdil.omacom-news toggle >/dev/null 2>&1; then
+            exit 0
+        fi
+        if [[ -f "${QML_SHELL}" ]]; then
+            exec "${QUICKSHELL_BIN}" -p "${QML_SHELL}"
+        fi
+    fi
+elif [[ "${MODE}" == "standalone" ]]; then
+    if [[ -n "${QUICKSHELL_BIN}" && -f "${QML_SHELL}" ]]; then
+        exec "${QUICKSHELL_BIN}" -p "${QML_SHELL}"
+    fi
+    echo "Error: quickshell or qml/shell.qml not found for --standalone mode." >&2
+    exit 1
 fi
 
 BIN="${DIR}/omacomnews-engine"
 if [[ -x "${BIN}" ]]; then
-    "${BIN}" "$@"
+    exec "${BIN}" "$@"
 else
     echo "Building omacomnews-engine from source..." >&2
-    (cd "${DIR}" && cargo build --release --locked && install -m 755 "${DIR}/target/release/omacomnews-engine" "${BIN}")
-    "${BIN}" "$@"
+    (cd -- "${DIR}" && cargo build --release --locked && /usr/bin/install -m 755 -- "${DIR}/target/release/omacomnews-engine" "${BIN}")
+    exec "${BIN}" "$@"
 fi

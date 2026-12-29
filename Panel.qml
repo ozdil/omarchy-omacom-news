@@ -1,9 +1,10 @@
 import QtQuick
 import QtQuick.Layouts
-import QtQuick.Controls
+import QtQuick.Controls as QQC
 import Quickshell
 import Quickshell.Io
 import qs.Commons
+import qs.Commons as Commons
 import qs.Ui
 
 Panel {
@@ -12,9 +13,27 @@ Panel {
   ipcTarget: "ozdil.omacom-news"
   manageIpc: false
 
-  implicitWidth: button.implicitWidth
-  implicitHeight: button.implicitHeight
+  // ---- Theme & layout tokens (Omarchy 4.6 / Qt 6.12)
+  readonly property bool vertical: bar ? bar.vertical === true : false
+  readonly property real barSize: (bar && bar.barSize) ? bar.barSize : (Style.bar.height || 30)
+  readonly property color foreground: bar ? bar.foreground : Commons.Color.foreground
+  readonly property color background: bar ? bar.background : Commons.Color.background
+  readonly property color popupBackground: (Commons.Color.popups && Commons.Color.popups.background) ? Commons.Color.popups.background : Commons.Color.background
+  readonly property color accent: Commons.Color.accent
+  readonly property color urgent: (bar && bar.urgent) ? bar.urgent : Commons.Color.urgent
+  readonly property color warning: (Commons.Color.warning !== undefined && Commons.Color.warning !== null) ? Commons.Color.warning : root.urgent
+  readonly property color textSecondary: Util.alpha(root.foreground, 0.85)
+  readonly property color textTertiary: Util.alpha(root.foreground, 0.65)
+  readonly property color subtleFill: Util.alpha(root.foreground, 0.06)
+  readonly property color hoverFill: bar ? Style.hoverFillFor(bar.foreground, Commons.Color.accent) : Util.alpha(root.foreground, 0.08)
+  readonly property color selectedFill: bar ? Style.selectedFillFor(bar.foreground, Commons.Color.accent) : Util.alpha(root.accent, 0.16)
+  readonly property string fontFamily: (bar && bar.fontFamily) || Style.font.family || "JetBrainsMono Nerd Font"
+  readonly property color barIconColor: (root.unreadCount > 0 || root.opened) ? root.barForeground : Util.alpha(root.barForeground, 0.68)
 
+  implicitWidth: root.vertical ? root.barSize : (button.implicitWidth > 0 ? button.implicitWidth : (Style.bar.iconSlot || Style.space(28)))
+  implicitHeight: root.vertical ? (button.implicitHeight > 0 ? button.implicitHeight : (Style.bar.iconSlot || Style.space(28))) : root.barSize
+
+  // ---- Feed & system state
   property int totalCount: 0
   property int unreadCount: 0
   property string installedVersion: ""
@@ -23,96 +42,36 @@ Panel {
   property string latestTitle: ""
   property string latestDate: ""
   property var articles: []
-  property string currentCategory: "ALL" // "ALL", "NEWS", "RELEASE", "FOUNDATION"
+  property bool isLoading: false
+  property bool hasLoaded: false
+  property string loadError: ""
+  property string lastActionArg: ""
+
+  // "ALL", "NEWS", "RELEASE", "FOUNDATION", "DISTRO", "ECOSYSTEM"
+  property string currentCategory: "ALL"
   property bool showAboutModal: false
-  readonly property string manifestPath: Qt.resolvedUrl("manifest.json").toString().replace(/^file:\/\//, "")
-  readonly property string manifestFallbackPath: (Quickshell.env("HOME") || "/home/ozdil") + "/.config/omarchy/plugins/ozdil.omacom-news/manifest.json"
-
-  property string pluginName: "OmaNews"
-  property string pluginVersion: "1.4.2"
-  property string pluginDescription: "Official Omarchy news dispatches, distro releases, category filters, and in-app ReaderModal with Jev AI summary."
-  property string pluginAuthor: "Ozan Özdil (ozdil)"
-  property string pluginLicense: "MIT"
-  property bool pluginVerified: true
-
-  function loadManifest(rawJson) {
-    try {
-      if (!rawJson || String(rawJson).trim() === "") return
-      var parsed = JSON.parse(rawJson)
-      if (parsed.name) root.pluginName = parsed.name
-      if (parsed.version) root.pluginVersion = parsed.version
-      if (parsed.description) root.pluginDescription = parsed.description
-      if (parsed.author) root.pluginAuthor = parsed.author
-      if (parsed.license) root.pluginLicense = parsed.license
-      if (parsed.verified !== undefined) root.pluginVerified = Boolean(parsed.verified)
-    } catch(e) {}
-  }
-
   property bool showReaderModal: false
   property var activeArticle: null
   property int selectedIndex: 0
   property bool cursorActive: false
-
-  onOpenedChanged: {
-    if (root.opened) {
-      selectedIndex = 0
-      cursorActive = false
-      if (!engineProc.running) engineProc.running = true
-    }
-  }
-
-  function moveCursor(dy) {
-    if (!cursorActive) {
-      cursorActive = true
-      selectedIndex = 0
-      return
-    }
-    var len = root.filteredArticles ? Math.min(root.filteredArticles.length, 8) : 0
-    if (len === 0) return
-    var next = selectedIndex + dy
-    if (next < 0) next = 0
-    if (next >= len) next = len - 1
-    selectedIndex = next
-  }
-
   property string toastMessage: ""
   property bool showToast: false
 
-  function triggerToast(msg) {
-    toastMessage = msg
-    showToast = true
-    toastTimer.restart()
+  readonly property string configBaseDir: {
+    var xdg = Quickshell.env("XDG_CONFIG_HOME")
+    if (xdg) return xdg
+    var home = Quickshell.env("HOME")
+    return home ? (home + "/.config") : ""
   }
+  readonly property string manifestPath: decodeURIComponent(Qt.resolvedUrl("manifest.json").toString().replace(/^file:\/\//, ""))
+  readonly property string manifestFallbackPath: root.configBaseDir ? (root.configBaseDir + "/omarchy/plugins/ozdil.omacom-news/manifest.json") : ""
 
-  function copySelectedUrl() {
-    if (!root.filteredArticles || root.filteredArticles.length === 0) return
-    var art = root.filteredArticles[selectedIndex]
-    if (art && art.url) {
-      root.sendCmd("--copy-url", art.url)
-      triggerToast("URL copied to clipboard")
-    }
-  }
-
-  function activateSelected() {
-    if (!root.filteredArticles || root.filteredArticles.length === 0) return
-    var art = root.filteredArticles[selectedIndex]
-    if (art) {
-      root.activeArticle = art
-      root.showReaderModal = true
-      if (art.id && !art.is_read) root.sendCmd("--mark-read-single", art.id)
-    }
-  }
-
-  function openSelectedExternally() {
-    if (!root.filteredArticles || root.filteredArticles.length === 0) return
-    var art = root.filteredArticles[selectedIndex]
-    if (art && art.url) {
-      Qt.openUrlExternally(art.url)
-      if (art.id && !art.is_read) root.sendCmd("--mark-read-single", art.id)
-    }
-  }
-
-  readonly property string fontFamily: (root.bar && root.bar.fontFamily) ? root.bar.fontFamily : ((typeof Style !== "undefined" && Style.font && Style.font.family) ? Style.font.family : "JetBrainsMono Nerd Font, JetBrains Mono, monospace")
+  property string pluginName: "OmaNews"
+  property string pluginVersion: "1.5.0"
+  property string pluginDescription: "Official Omarchy news dispatches, distro releases, category filters, and in-app ReaderModal."
+  property string pluginAuthor: "Ozan Özdil (ozdil)"
+  property string pluginLicense: "MIT"
+  property bool pluginVerified: false
 
   readonly property var filteredArticles: {
     if (!root.articles || root.articles.length === 0) return []
@@ -135,18 +94,202 @@ Panel {
     return root.articles
   }
 
+  readonly property var displayedArticles: root.filteredArticles ? root.filteredArticles.slice(0, 20) : []
+
+  function loadManifest(rawJson) {
+    try {
+      if (!rawJson || String(rawJson).trim() === "") return
+      var parsed = JSON.parse(rawJson)
+      if (!parsed || typeof parsed !== "object") return
+      if (parsed.name) root.pluginName = String(parsed.name)
+      if (parsed.version) root.pluginVersion = String(parsed.version)
+      if (parsed.description) root.pluginDescription = String(parsed.description)
+      if (parsed.author) root.pluginAuthor = String(parsed.author)
+      if (parsed.license) root.pluginLicense = String(parsed.license)
+      root.pluginVerified = parsed.verified === true
+    } catch (e) {}
+  }
+
+  function isSafeHttpsUrl(rawUrl) {
+    if (typeof rawUrl !== "string") return false
+    var u = rawUrl.trim()
+    if (u.length === 0 || u.length > 2048) return false
+    if (/[\s\x00-\x1f\x7f-\x9f\xa0\u200b-\u200f\u2028-\u202e\u2066-\u2069\ufeff\\]/.test(u)) return false
+    var m = u.match(/^https:\/\/([a-z0-9](?:[a-z0-9.-]{0,251}[a-z0-9])?)(?::(\d{1,5}))?(?:[/?#].*)?$/i)
+    if (!m) return false
+    if (m[1].indexOf("..") !== -1) return false
+    if (m[2]) {
+      var port = parseInt(m[2], 10)
+      if (isNaN(port) || port < 1 || port > 65535) return false
+    }
+    return true
+  }
+
+  function urlHost(rawUrl) {
+    if (!root.isSafeHttpsUrl(rawUrl)) return ""
+    var m = String(rawUrl).trim().match(/^https:\/\/([^/?#:]+)/i)
+    return m ? m[1] : ""
+  }
+
+  function safeOpenUrl(rawUrl) {
+    if (!root.isSafeHttpsUrl(rawUrl)) {
+      root.triggerToast("Invalid or non-HTTPS URL blocked")
+      return false
+    }
+    Qt.openUrlExternally(String(rawUrl).trim())
+    return true
+  }
+
+  function selectCategory(catId) {
+    root.currentCategory = catId
+    root.selectedIndex = 0
+    root.cursorActive = false
+    if (feedFlick) feedFlick.contentY = 0
+  }
+
+  function ensureCursorVisible() {
+    if (!feedFlick || !root.cursorActive) return
+    var item = articleRepeater.itemAt(root.selectedIndex)
+    if (!item) return
+    var pt = item.mapToItem(panelColumn, 0, 0)
+    var top = pt.y
+    var bottom = top + item.height
+    if (top < feedFlick.contentY) {
+      feedFlick.contentY = Math.max(0, top)
+    } else if (bottom > feedFlick.contentY + feedFlick.height) {
+      var maxY = Math.max(0, feedFlick.contentHeight - feedFlick.height)
+      feedFlick.contentY = Math.min(maxY, bottom - feedFlick.height)
+    }
+  }
+
+  function moveCursor(dy) {
+    var len = root.displayedArticles ? root.displayedArticles.length : 0
+    if (len === 0) return
+    if (!root.cursorActive) {
+      root.cursorActive = true
+      root.selectedIndex = 0
+      Qt.callLater(root.ensureCursorVisible)
+      return
+    }
+    var next = root.selectedIndex + dy
+    if (next < 0) next = 0
+    if (next >= len) next = len - 1
+    root.selectedIndex = next
+    Qt.callLater(root.ensureCursorVisible)
+  }
+
+  function triggerToast(msg) {
+    root.toastMessage = msg
+    root.showToast = true
+    toastTimer.restart()
+  }
+
+  function copyArticleUrl(url) {
+    if (!root.isSafeHttpsUrl(url)) {
+      root.triggerToast("Invalid or non-HTTPS URL blocked")
+      return
+    }
+    if (root.sendCmd("--copy-url", String(url).trim())) {
+      root.triggerToast("URL copied to clipboard")
+    }
+  }
+
+  function copySelectedUrl() {
+    if (root.showReaderModal && root.activeArticle && root.activeArticle.url) {
+      root.copyArticleUrl(root.activeArticle.url)
+      return
+    }
+    if (!root.displayedArticles || root.displayedArticles.length === 0) return
+    var idx = Math.max(0, Math.min(root.selectedIndex, root.displayedArticles.length - 1))
+    var art = root.displayedArticles[idx]
+    if (art && art.url) root.copyArticleUrl(art.url)
+  }
+
+  function openArticleReader(art) {
+    if (!art) return
+    root.activeArticle = art
+    root.showReaderModal = true
+    if (readerBodyFlick) readerBodyFlick.contentY = 0
+    if (art.id && !art.is_read) {
+      root.markArticleReadLocally(art.id)
+      root.sendCmd("--mark-read-single", art.id)
+    }
+  }
+
+  function activateSelected() {
+    if (root.showReaderModal || root.showAboutModal) return
+    if (!root.displayedArticles || root.displayedArticles.length === 0) return
+    var idx = Math.max(0, Math.min(root.selectedIndex, root.displayedArticles.length - 1))
+    root.openArticleReader(root.displayedArticles[idx])
+  }
+
+  function openSelectedExternally() {
+    if (root.showReaderModal && root.activeArticle && root.activeArticle.url) {
+      root.safeOpenUrl(root.activeArticle.url)
+      return
+    }
+    if (!root.displayedArticles || root.displayedArticles.length === 0) return
+    var idx = Math.max(0, Math.min(root.selectedIndex, root.displayedArticles.length - 1))
+    var art = root.displayedArticles[idx]
+    if (art && art.url && root.safeOpenUrl(art.url)) {
+      if (art.id && !art.is_read) {
+        root.markArticleReadLocally(art.id)
+        root.sendCmd("--mark-read-single", art.id)
+      }
+    }
+  }
+
+  function markArticleReadLocally(articleId) {
+    if (!root.articles || !articleId) return
+    var changed = false
+    var updated = []
+    for (var i = 0; i < root.articles.length; i++) {
+      var item = root.articles[i]
+      if (item && item.id === articleId && !item.is_read) {
+        var copy = Object.assign({}, item, { is_read: true })
+        updated.push(copy)
+        changed = true
+      } else {
+        updated.push(item)
+      }
+    }
+    if (changed) {
+      root.articles = updated
+      root.unreadCount = Math.max(0, root.unreadCount - 1)
+    }
+  }
+
   function resolveEnginePath() {
-    return Qt.resolvedUrl("omacomnews-engine").toString().replace(/^file:\/\//, "")
+    return decodeURIComponent(Qt.resolvedUrl("omacomnews-engine").toString().replace(/^file:\/\//, ""))
+  }
+
+  function refreshFeed() {
+    if (engineProc.running) return
+    root.isLoading = true
+    root.loadError = ""
+    engineProc.running = true
   }
 
   function sendCmd(arg, param) {
+    if (actionProc.running) return false
     var eng = root.resolveEnginePath()
-    if (param) {
-      actionProc.command = [eng, arg, param]
+    root.lastActionArg = arg
+    if (param !== undefined && param !== null && String(param) !== "") {
+      actionProc.command = [eng, arg, String(param)]
     } else {
       actionProc.command = [eng, arg]
     }
     actionProc.running = true
+    return true
+  }
+
+  onOpenedChanged: {
+    if (root.opened) {
+      root.selectedIndex = 0
+      root.cursorActive = false
+      root.refreshFeed()
+      Qt.callLater(function() { keyCatcher.forceActiveFocus() })
+    }
   }
 
   IpcHandler {
@@ -154,26 +297,56 @@ Panel {
     function open() { root.open() }
     function close() { root.close() }
     function toggle() { root.toggle() }
+    function refresh() { root.refreshFeed() }
   }
 
   Process {
     id: engineProc
     command: [root.resolveEnginePath(), "--json"]
+    property string stdoutBuf: ""
+    property string stderrBuf: ""
+    onStarted: {
+      stdoutBuf = ""
+      stderrBuf = ""
+      root.isLoading = true
+    }
     stdout: StdioCollector {
       waitForEnd: true
       onStreamFinished: {
-        try {
-          var raw = String(text || "").slice(0, 1048576)
-          var data = JSON.parse(raw)
-          root.totalCount = data.total || 0
-          root.unreadCount = data.unread || 0
-          root.installedVersion = data.installed_version || ""
-          root.latestRelease = data.latest_release || ""
-          root.isSystemUpdated = data.is_system_updated !== undefined ? data.is_system_updated : true
-          root.latestTitle = data.latest_title || ""
-          root.latestDate = data.latest_date || ""
-          root.articles = data.articles || []
-        } catch (e) {}
+        engineProc.stdoutBuf = String(text || "").slice(0, 1048576)
+      }
+    }
+    stderr: StdioCollector {
+      waitForEnd: true
+      onStreamFinished: {
+        engineProc.stderrBuf = String(text || "").slice(0, 1024).trim()
+      }
+    }
+    onExited: function(exitCode) {
+      root.isLoading = false
+      if (exitCode !== 0) {
+        root.loadError = engineProc.stderrBuf !== "" ? engineProc.stderrBuf : "Unable to load news feed engine."
+        root.hasLoaded = true
+        return
+      }
+      try {
+        var data = JSON.parse(engineProc.stdoutBuf || "{}")
+        root.totalCount = Number(data.total) || 0
+        root.unreadCount = Number(data.unread) || 0
+        root.installedVersion = String(data.installed_version || "")
+        root.latestRelease = String(data.latest_release || "")
+        root.isSystemUpdated = data.is_system_updated !== undefined ? Boolean(data.is_system_updated) : true
+        root.latestTitle = String(data.latest_title || "")
+        root.latestDate = String(data.latest_date || "")
+        root.articles = Array.isArray(data.articles) ? data.articles : []
+        root.loadError = ""
+        root.hasLoaded = true
+        if (root.selectedIndex >= root.displayedArticles.length) {
+          root.selectedIndex = Math.max(0, root.displayedArticles.length - 1)
+        }
+      } catch (e) {
+        root.loadError = "Invalid response received from omacomnews-engine."
+        root.hasLoaded = true
       }
     }
   }
@@ -181,7 +354,15 @@ Panel {
   Process {
     id: actionProc
     onExited: function(exitCode) {
-      engineProc.running = true
+      var arg = root.lastActionArg
+      root.lastActionArg = ""
+      if (exitCode !== 0) {
+        root.triggerToast("Action failed (" + exitCode + ")")
+        return
+      }
+      if (arg === "--mark-all-read" || arg === "--mark-read" || arg === "--mark-read-single") {
+        root.refreshFeed()
+      }
     }
   }
 
@@ -189,11 +370,10 @@ Panel {
     id: manifestWatcher
     path: root.manifestPath
     watchChanges: true
-    atomicWrites: true
     printErrors: false
     onLoaded: root.loadManifest(text())
     onLoadFailed: {
-      manifestFallbackWatcher.reload()
+      if (root.manifestFallbackPath !== "") manifestFallbackWatcher.reload()
     }
     onFileChanged: reload()
   }
@@ -202,7 +382,6 @@ Panel {
     id: manifestFallbackWatcher
     path: root.manifestFallbackPath
     watchChanges: true
-    atomicWrites: true
     printErrors: false
     onLoaded: root.loadManifest(text())
     onFileChanged: reload()
@@ -212,23 +391,19 @@ Panel {
     interval: 30000
     running: true
     repeat: true
-    triggeredOnStart: true
-    onTriggered: {
-      if (!engineProc.running) engineProc.running = true
-    }
+    triggeredOnStart: false
+    onTriggered: root.refreshFeed()
   }
 
   Timer {
     id: toastTimer
-    interval: 2000
+    interval: 2200
     repeat: false
-    onTriggered: {
-      root.showToast = false
-    }
+    onTriggered: root.showToast = false
   }
 
   Component.onCompleted: {
-    if (!engineProc.running) engineProc.running = true
+    root.refreshFeed()
   }
   Component.onDestruction: {
     if (engineProc.running) engineProc.running = false
@@ -239,14 +414,20 @@ Panel {
     id: button
     anchors.fill: parent
     bar: root.bar
-    text: ""
-    foreground: root.bar ? root.bar.foreground : Color.foreground
-    tooltipText: "OmaNews Hub\n" +
-                 (root.installedVersion ? ("Omarchy: " + root.installedVersion + (root.isSystemUpdated ? " (Up to date)\n" : " (Update available)\n")) : "") +
-                 (root.latestRelease ? ("Latest Release: " + root.latestRelease + "\n") : "") +
-                 (root.unreadCount > 0 ? (root.unreadCount + " unread dispatch" + (root.unreadCount > 1 ? "es" : "") + " / updates") : "All dispatches read")
+    text: "\uf1ea"
+    foreground: root.barIconColor
+    tooltipText: root.opened ? "" : (
+      "OmaNews Hub\n" +
+      (root.installedVersion ? ("Omarchy: " + root.installedVersion + (root.isSystemUpdated ? " (Up to date)\n" : " (Update available)\n")) : "") +
+      (root.latestRelease ? ("Latest Release: " + root.latestRelease + "\n") : "") +
+      (root.unreadCount > 0 ? (root.unreadCount + " unread dispatch" + (root.unreadCount > 1 ? "es" : "")) : "All dispatches read")
+    )
     onPressed: function(b) {
-      root.toggle()
+      if (b === Qt.MiddleButton) {
+        root.refreshFeed()
+      } else {
+        root.toggle()
+      }
     }
   }
 
@@ -258,7 +439,14 @@ Panel {
     open: root.opened
     focusTarget: keyCatcher
     contentWidth: panel.fittedContentWidth(Style.space(480))
-    contentHeight: panel.fittedContentHeight(panelColumn.implicitHeight, Style.space(620))
+    contentHeight: panel.fittedContentHeight(
+      root.showReaderModal
+        ? Style.space(520)
+        : (root.showAboutModal
+            ? Math.max(aboutCardColumn.implicitHeight + Style.space(48), Style.space(340))
+            : Math.max(panelColumn.implicitHeight, Style.space(280))),
+      Style.space(620)
+    )
 
     PanelKeyCatcher {
       id: keyCatcher
@@ -273,313 +461,437 @@ Panel {
         }
       }
       onTabRequested: function(direction) { root.switchPanel(direction) }
-      onMoveRequested: function(dx, dy) { root.moveCursor(dy) }
+      onMoveRequested: function(dx, dy) {
+        if (root.showReaderModal || root.showAboutModal) return
+        if (dy !== 0) root.moveCursor(dy)
+      }
       onActivateRequested: root.activateSelected()
       onTextKey: function(t) {
-        if (t === "r" || t === "R") {
-          if (!engineProc.running) engineProc.running = true
-        } else if (t === "c" || t === "C") {
-          root.copySelectedUrl()
+        if (t === "c" || t === "C") {
+          if (!root.showAboutModal) root.copySelectedUrl()
         } else if (t === "o" || t === "O") {
-          root.openSelectedExternally()
+          if (!root.showAboutModal) root.openSelectedExternally()
         } else if (t === "a" || t === "A") {
-          root.showAboutModal = !root.showAboutModal
+          if (!root.showReaderModal) root.showAboutModal = !root.showAboutModal
+        } else if (root.showReaderModal || root.showAboutModal) {
+          return
+        } else if (t === "r" || t === "R") {
+          root.refreshFeed()
         } else if (t === "1") {
-          root.currentCategory = "ALL"
+          root.selectCategory("ALL")
         } else if (t === "2") {
-          root.currentCategory = "NEWS"
+          root.selectCategory("NEWS")
         } else if (t === "3") {
-          root.currentCategory = "RELEASE"
+          root.selectCategory("RELEASE")
         } else if (t === "4") {
-          root.currentCategory = "FOUNDATION"
+          root.selectCategory("FOUNDATION")
         } else if (t === "5") {
-          root.currentCategory = "DISTRO"
+          root.selectCategory("DISTRO")
         } else if (t === "6") {
-          root.currentCategory = "ECOSYSTEM"
+          root.selectCategory("ECOSYSTEM")
         }
       }
 
-      ScrollView {
-        id: scrollArea
+      // ---------- Main Feed View ----------
+      Flickable {
+        id: feedFlick
         anchors.fill: parent
         clip: true
-        ScrollBar.horizontal.policy: ScrollBar.AlwaysOff
-        ScrollBar.vertical.policy: panelColumn.implicitHeight > height ? ScrollBar.AsNeeded : ScrollBar.AlwaysOff
+        contentWidth: width
+        contentHeight: panelColumn.implicitHeight
+        boundsBehavior: Flickable.StopAtBounds
+        flickableDirection: Flickable.VerticalFlick
+        interactive: contentHeight > height
+        QQC.ScrollBar.vertical: QQC.ScrollBar { policy: QQC.ScrollBar.AsNeeded }
 
         Column {
           id: panelColumn
-        width: scrollArea.availableWidth
-        spacing: Style.space(12)
+          width: feedFlick.width
+          spacing: Style.space(12)
 
-        // ---------- Hero: Newspaper icon · title/status ----------
-        Item {
-          width: parent.width
-          implicitHeight: Math.max(heroIcon.implicitHeight, heroLabels.implicitHeight)
+          // ---------- Hero: Newspaper icon · title/status ----------
+          Item {
+            width: parent.width
+            implicitHeight: Math.max(heroIcon.implicitHeight, heroLabels.implicitHeight)
 
-          Text {
-            id: heroIcon
-            textFormat: Text.PlainText
-            text: ""
-            color: root.bar ? root.bar.foreground : Color.foreground
-            font.family: root.fontFamily
-            font.pixelSize: Style.font.display
-            anchors.left: parent.left
-            anchors.verticalCenter: parent.verticalCenter
-          }
+            Text {
+              id: heroIcon
+              textFormat: Text.PlainText
+              text: "\uf1ea"
+              color: root.foreground
+              font.family: root.fontFamily
+              font.pixelSize: Style.font.display
+              anchors.left: parent.left
+              anchors.verticalCenter: parent.verticalCenter
+            }
 
-          Column {
-            id: heroLabels
-            anchors.left: heroIcon.right
-            anchors.leftMargin: Style.space(14)
-            anchors.right: parent.right
-            anchors.verticalCenter: parent.verticalCenter
-            spacing: Style.space(2)
+            Column {
+              id: heroLabels
+              anchors.left: heroIcon.right
+              anchors.leftMargin: Style.space(14)
+              anchors.right: parent.right
+              anchors.verticalCenter: parent.verticalCenter
+              spacing: Style.space(2)
 
-            RowLayout {
-              width: parent.width
-              spacing: Style.space(8)
+              RowLayout {
+                width: parent.width
+                spacing: Style.space(8)
+
+                Text {
+                  textFormat: Text.PlainText
+                  text: root.pluginName
+                  color: root.foreground
+                  font.family: root.fontFamily
+                  font.pixelSize: Style.font.title
+                  font.bold: true
+                  elide: Text.ElideRight
+                  Layout.minimumWidth: 0
+                }
+
+                Item { Layout.fillWidth: true }
+
+                Button {
+                  iconText: "󰋽"
+                  tooltipText: "About & Imprint"
+                  foreground: root.foreground
+                  accent: root.accent
+                  fontFamily: root.fontFamily
+                  fontSize: Style.font.caption
+                  bordered: true
+                  onClicked: root.showAboutModal = !root.showAboutModal
+                }
+
+                // System Version Badge
+                Rectangle {
+                  implicitWidth: Math.min(Style.space(220), verText.implicitWidth + Style.space(12))
+                  implicitHeight: verText.implicitHeight + Style.space(6)
+                  Layout.maximumWidth: Style.space(220)
+                  radius: Style.cornerRadius
+                  color: root.isSystemUpdated ? root.selectedFill : Util.alpha(root.warning, 0.16)
+                  border.color: root.isSystemUpdated ? root.accent : root.warning
+                  border.width: 1
+
+                  Text {
+                    id: verText
+                    anchors.left: parent.left
+                    anchors.right: parent.right
+                    anchors.verticalCenter: parent.verticalCenter
+                    anchors.leftMargin: Style.space(6)
+                    anchors.rightMargin: Style.space(6)
+                    horizontalAlignment: Text.AlignHCenter
+                    textFormat: Text.PlainText
+                    text: (root.installedVersion ? ("Omarchy " + root.installedVersion) : "Omarchy") + (root.isSystemUpdated ? " • Up to date" : " • Update!")
+                    color: root.isSystemUpdated ? root.foreground : root.warning
+                    font.family: root.fontFamily
+                    font.pixelSize: Style.font.caption
+                    font.bold: true
+                    elide: Text.ElideRight
+                  }
+                }
+              }
 
               Text {
+                width: parent.width
                 textFormat: Text.PlainText
-                text: "OmaNews"
-                color: root.bar ? root.bar.foreground : Color.foreground
+                text: (root.isLoading && !root.hasLoaded
+                  ? "FETCHING DISPATCHES..."
+                  : (root.unreadCount > 0
+                      ? (root.unreadCount + " NEW DISPATCHES & UPDATES")
+                      : "ALL DISPATCHES UP TO DATE"))
+                color: root.unreadCount > 0 ? root.foreground : root.textTertiary
                 font.family: root.fontFamily
-                font.pixelSize: Style.font.title
+                font.pixelSize: Style.font.caption
                 font.bold: true
+                font.letterSpacing: 1.0
+                elide: Text.ElideRight
               }
+            }
+          }
 
-              Item { Layout.fillWidth: true }
+          // ---------- Filter Tabs Section ----------
+          RowLayout {
+            width: parent.width
+            spacing: Style.space(4)
 
-              Button {
-                iconText: "󰋽"
-                tooltipText: "About & Imprint"
-                foreground: root.bar ? root.bar.foreground : Color.foreground
-                accent: Color.accent
-                fontFamily: root.fontFamily
-                fontSize: Style.font.caption
-                bordered: true
-                onClicked: root.showAboutModal = !root.showAboutModal
-              }
-
-              // System Version Badge
-              Rectangle {
-                implicitWidth: verText.implicitWidth + Style.space(12)
-                implicitHeight: verText.implicitHeight + Style.space(6)
+            Repeater {
+              model: [
+                { id: "ALL", label: "All (" + root.totalCount + ")" },
+                { id: "NEWS", label: "News" },
+                { id: "RELEASE", label: "Releases" },
+                { id: "FOUNDATION", label: "Foundation" },
+                { id: "DISTRO", label: "Distro" },
+                { id: "ECOSYSTEM", label: "Ecosystem" }
+              ]
+              delegate: Rectangle {
+                required property var modelData
+                readonly property bool isSelected: root.currentCategory === modelData.id
+                Layout.fillWidth: true
+                Layout.minimumWidth: 0
+                implicitHeight: Style.space(26)
                 radius: Style.cornerRadius
-                color: Style.selectedFillFor(root.bar ? root.bar.foreground : Color.foreground, Color.accent)
-                border.color: Qt.darker(root.bar ? root.bar.foreground : Color.foreground, 1.4)
+                color: isSelected ? root.selectedFill : (tabMouse.containsMouse ? root.hoverFill : root.subtleFill)
+                border.color: isSelected ? root.accent : Util.alpha(root.foreground, 0.14)
                 border.width: 1
 
                 Text {
-                  id: verText
-                  anchors.centerIn: parent
+                  anchors.left: parent.left
+                  anchors.right: parent.right
+                  anchors.verticalCenter: parent.verticalCenter
+                  anchors.leftMargin: Style.space(4)
+                  anchors.rightMargin: Style.space(4)
+                  horizontalAlignment: Text.AlignHCenter
                   textFormat: Text.PlainText
-                  text: (root.installedVersion ? ("Omarchy " + root.installedVersion) : "Omarchy") + (root.isSystemUpdated ? " • Up to date" : " • Update Available!")
-                  color: root.bar ? root.bar.foreground : Color.foreground
+                  text: modelData.label
+                  color: isSelected ? root.foreground : root.textSecondary
                   font.family: root.fontFamily
                   font.pixelSize: Style.font.caption
-                  font.bold: true
+                  font.bold: isSelected
+                  elide: Text.ElideRight
+                }
+
+                MouseArea {
+                  id: tabMouse
+                  anchors.fill: parent
+                  hoverEnabled: true
+                  cursorShape: Qt.PointingHandCursor
+                  onClicked: root.selectCategory(modelData.id)
+                }
+              }
+            }
+          }
+
+          PanelSeparator {
+            width: parent.width
+            foreground: root.foreground
+          }
+
+          // ---------- Loading / Error / Empty States ----------
+          Rectangle {
+            visible: root.loadError !== ""
+            width: parent.width
+            implicitHeight: errText.implicitHeight + Style.space(16)
+            radius: Style.cornerRadius
+            color: Util.alpha(root.urgent, 0.12)
+            border.color: root.urgent
+            border.width: 1
+
+            Text {
+              id: errText
+              anchors.left: parent.left
+              anchors.right: parent.right
+              anchors.verticalCenter: parent.verticalCenter
+              anchors.margins: Style.space(10)
+              textFormat: Text.PlainText
+              text: root.loadError
+              color: root.urgent
+              font.family: root.fontFamily
+              font.pixelSize: Style.font.caption
+              wrapMode: Text.WordWrap
+            }
+          }
+
+          Rectangle {
+            visible: root.isLoading && !root.hasLoaded && root.displayedArticles.length === 0
+            width: parent.width
+            implicitHeight: Style.space(64)
+            radius: Style.cornerRadius
+            color: root.subtleFill
+            border.color: Util.alpha(root.foreground, 0.12)
+            border.width: 1
+
+            Text {
+              anchors.centerIn: parent
+              textFormat: Text.PlainText
+              text: "Loading Omarchy dispatches & releases..."
+              color: root.textSecondary
+              font.family: root.fontFamily
+              font.pixelSize: Style.font.caption
+            }
+          }
+
+          Rectangle {
+            visible: root.hasLoaded && !root.isLoading && root.displayedArticles.length === 0 && root.loadError === ""
+            width: parent.width
+            implicitHeight: Style.space(64)
+            radius: Style.cornerRadius
+            color: root.subtleFill
+            border.color: Util.alpha(root.foreground, 0.12)
+            border.width: 1
+
+            Text {
+              anchors.centerIn: parent
+              textFormat: Text.PlainText
+              text: "No dispatches match the selected category."
+              color: root.textSecondary
+              font.family: root.fontFamily
+              font.pixelSize: Style.font.caption
+            }
+          }
+
+          // ---------- Articles & Releases Feed List ----------
+          Column {
+            width: parent.width
+            spacing: Style.space(6)
+            visible: root.displayedArticles.length > 0
+
+            Repeater {
+              id: articleRepeater
+              model: root.displayedArticles
+              delegate: Rectangle {
+                required property var modelData
+                required property int index
+                readonly property bool isKeyboardFocused: root.cursorActive && index === root.selectedIndex
+                readonly property var artData: modelData
+
+                width: parent.width
+                implicitHeight: artLayout.implicitHeight + Style.space(16)
+                radius: Style.cornerRadius
+                color: isKeyboardFocused
+                  ? root.selectedFill
+                  : (cardMouse.containsMouse ? root.hoverFill : root.subtleFill)
+                border.color: isKeyboardFocused
+                  ? root.accent
+                  : Util.alpha(root.foreground, cardMouse.containsMouse ? 0.24 : 0.12)
+                border.width: 1
+
+                MouseArea {
+                  id: cardMouse
+                  anchors.fill: parent
+                  z: -1
+                  hoverEnabled: true
+                  cursorShape: Qt.PointingHandCursor
+                  onClicked: function(mouse) {
+                    if (!artData) return
+                    root.selectedIndex = index
+                    root.cursorActive = true
+                    if (mouse.modifiers & Qt.ShiftModifier) {
+                      if (artData.url && root.safeOpenUrl(artData.url) && artData.id && !artData.is_read) {
+                        root.markArticleReadLocally(artData.id)
+                        root.sendCmd("--mark-read-single", artData.id)
+                      }
+                    } else {
+                      root.openArticleReader(artData)
+                    }
+                  }
+                }
+
+                ColumnLayout {
+                  id: artLayout
+                  anchors.left: parent.left
+                  anchors.right: parent.right
+                  anchors.top: parent.top
+                  anchors.margins: Style.space(10)
+                  spacing: Style.space(4)
+
+                  // Top: Category Badge, Date/Author, Copy & Read Status
+                  RowLayout {
+                    Layout.fillWidth: true
+                    spacing: Style.space(6)
+
+                    Rectangle {
+                      implicitWidth: catLabel.implicitWidth + Style.space(10)
+                      implicitHeight: catLabel.implicitHeight + Style.space(4)
+                      radius: Style.cornerRadius
+                      color: "transparent"
+                      border.color: Util.alpha(root.foreground, 0.28)
+                      border.width: 1
+
+                      Text {
+                        id: catLabel
+                        anchors.centerIn: parent
+                        textFormat: Text.PlainText
+                        text: (artData && artData.category ? String(artData.category) : "News").toUpperCase()
+                        color: root.foreground
+                        font.family: root.fontFamily
+                        font.pixelSize: Style.font.tiny || 9
+                        font.bold: true
+                      }
+                    }
+
+                    Text {
+                      Layout.fillWidth: true
+                      Layout.minimumWidth: 0
+                      textFormat: Text.PlainText
+                      text: artData ? ((artData.date || "") + (artData.author ? (" • " + artData.author) : "")) : ""
+                      color: root.textTertiary
+                      font.family: root.fontFamily
+                      font.pixelSize: Style.font.caption
+                      elide: Text.ElideRight
+                    }
+
+                    Button {
+                      implicitWidth: Style.space(22)
+                      implicitHeight: Style.space(18)
+                      text: "\uf0c5"
+                      tooltipText: "Copy link"
+                      bordered: false
+                      foreground: root.foreground
+                      fontFamily: root.fontFamily
+                      fontSize: Style.font.caption
+                      visible: Boolean(artData && root.isSafeHttpsUrl(artData.url))
+                      onClicked: root.copyArticleUrl(artData.url)
+                    }
+
+                    Text {
+                      textFormat: Text.PlainText
+                      text: artData && artData.is_read ? "READ" : "● NEW"
+                      color: artData && artData.is_read ? root.textTertiary : root.accent
+                      font.family: root.fontFamily
+                      font.pixelSize: Style.font.caption
+                      font.bold: true
+                    }
+                  }
+
+                  // Title
+                  Text {
+                    Layout.fillWidth: true
+                    Layout.minimumWidth: 0
+                    textFormat: Text.PlainText
+                    text: artData && artData.title ? String(artData.title) : ""
+                    color: root.foreground
+                    font.family: root.fontFamily
+                    font.pixelSize: Style.font.bodySmall
+                    font.bold: artData ? !artData.is_read : false
+                    wrapMode: Text.Wrap
+                    maximumLineCount: 2
+                    elide: Text.ElideRight
+                  }
+
+                  // Excerpt snippet
+                  Text {
+                    Layout.fillWidth: true
+                    Layout.minimumWidth: 0
+                    textFormat: Text.PlainText
+                    text: artData && artData.excerpt ? String(artData.excerpt) : ""
+                    color: root.textSecondary
+                    font.family: root.fontFamily
+                    font.pixelSize: Style.font.caption
+                    wrapMode: Text.Wrap
+                    maximumLineCount: 2
+                    elide: Text.ElideRight
+                    visible: text !== ""
+                  }
                 }
               }
             }
 
             Text {
+              visible: root.filteredArticles && root.filteredArticles.length > root.displayedArticles.length
+              width: parent.width
+              horizontalAlignment: Text.AlignHCenter
               textFormat: Text.PlainText
-              text: (root.unreadCount > 0 ? (root.unreadCount + " NEW DISPATCHES & UPDATES") : "ALL DISPATCHES & RELEASES UP TO DATE").toUpperCase()
-              color: root.unreadCount > 0 ? (root.bar ? root.bar.foreground : Color.foreground) : Qt.darker(root.bar ? root.bar.foreground : Color.foreground, 1.4)
+              text: "Showing " + root.displayedArticles.length + " of " + root.filteredArticles.length + " dispatches"
+              color: root.textTertiary
               font.family: root.fontFamily
               font.pixelSize: Style.font.caption
-              font.bold: true
-              font.letterSpacing: 1.2
             }
           }
-        }
 
-        // ---------- Filter Tabs Section ----------
-        RowLayout {
-          width: parent.width
-          spacing: Style.space(6)
-
-          Repeater {
-            model: [
-              { id: "ALL", label: "All (" + root.totalCount + ")" },
-              { id: "NEWS", label: "News" },
-              { id: "RELEASE", label: "Releases" },
-              { id: "FOUNDATION", label: "Foundation" },
-              { id: "DISTRO", label: "Distro" },
-              { id: "ECOSYSTEM", label: "Ecosystem" }
-            ]
-            delegate: Button {
-              Layout.fillWidth: true
-              text: modelData.label
-              selected: root.currentCategory === modelData.id
-              bordered: true
-              foreground: root.bar ? root.bar.foreground : Color.foreground
-              accent: Color.accent
-              fontFamily: root.fontFamily
-              fontSize: Style.font.caption
-              horizontalPadding: Style.space(8)
-              verticalPadding: Style.space(5)
-              onClicked: root.currentCategory = modelData.id
-            }
+          // ---------- Actions Section ----------
+          PanelSeparator {
+            width: parent.width
+            foreground: root.foreground
           }
-        }
-
-        PanelSeparator {
-          foreground: root.bar ? root.bar.foreground : Color.foreground
-        }
-
-        // ---------- Articles & Releases Feed List ----------
-        Column {
-          width: parent.width
-          spacing: Style.space(6)
-
-          Repeater {
-            model: root.filteredArticles ? root.filteredArticles.slice(0, 8) : []
-            delegate: Rectangle {
-              readonly property bool isKeyboardFocused: root.cursorActive && index === root.selectedIndex
-              width: parent.width
-              implicitHeight: artLayout.implicitHeight + Style.space(16)
-              radius: Style.cornerRadius
-              color: isKeyboardFocused
-                     ? Qt.rgba(Color.accent.r, Color.accent.g, Color.accent.b, 0.18)
-                     : Style.selectedFillFor(root.bar ? root.bar.foreground : Color.foreground, Color.accent)
-              border.color: isKeyboardFocused
-                            ? Color.accent
-                            : Qt.rgba(
-                                (root.bar ? root.bar.foreground : Color.foreground).r,
-                                (root.bar ? root.bar.foreground : Color.foreground).g,
-                                (root.bar ? root.bar.foreground : Color.foreground).b,
-                                0.12
-                              )
-              border.width: 1
-
-              readonly property var artData: modelData
-
-              ColumnLayout {
-                id: artLayout
-                anchors.left: parent.left
-                anchors.right: parent.right
-                anchors.top: parent.top
-                anchors.margins: Style.space(10)
-                spacing: Style.space(4)
-
-                // Top: Category Badge, Read status & Date
-                RowLayout {
-                  Layout.fillWidth: true
-                  spacing: Style.space(6)
-
-                  Rectangle {
-                    implicitWidth: catLabel.implicitWidth + Style.space(10)
-                    implicitHeight: catLabel.implicitHeight + Style.space(4)
-                    radius: Style.cornerRadius
-                    color: "transparent"
-                    border.color: Qt.darker(root.bar ? root.bar.foreground : Color.foreground, 1.4)
-                    border.width: 1
-
-                    Text {
-                      id: catLabel
-                      anchors.centerIn: parent
-                      textFormat: Text.PlainText
-                      text: (artData ? artData.category : "").toUpperCase()
-                      color: root.bar ? root.bar.foreground : Color.foreground
-                      font.family: root.fontFamily
-                      font.pixelSize: Style.font.tiny || 9
-                      font.bold: true
-                    }
-                  }
-
-                  Text {
-                    textFormat: Text.PlainText
-                    text: artData ? (artData.date + " • " + artData.author) : ""
-                    color: Qt.darker(root.bar ? root.bar.foreground : Color.foreground, 1.4)
-                    font.family: root.fontFamily
-                    font.pixelSize: Style.font.caption
-                  }
-
-                  Item { Layout.fillWidth: true }
-
-                  Button {
-                    implicitWidth: Style.space(22)
-                    implicitHeight: Style.space(18)
-                    text: ""
-                    bordered: false
-                    foreground: root.bar ? root.bar.foreground : Color.foreground
-                    fontFamily: root.fontFamily
-                    fontSize: Style.font.caption
-                    onClicked: {
-                      if (artData && artData.url) {
-                        root.sendCmd("--copy-url", artData.url)
-                        root.triggerToast("URL copied to clipboard")
-                      }
-                    }
-                  }
-
-                  Text {
-                    textFormat: Text.PlainText
-                    text: artData && artData.is_read ? "READ" : "● NEW"
-                    color: artData && artData.is_read ? Qt.darker(root.bar ? root.bar.foreground : Color.foreground, 1.8) : (root.bar ? root.bar.foreground : Color.foreground)
-                    font.family: root.fontFamily
-                    font.pixelSize: Style.font.caption
-                    font.bold: true
-                  }
-                }
-
-                // Title
-                Text {
-                  Layout.fillWidth: true
-                  textFormat: Text.PlainText
-                  text: artData ? String(artData.title) : ""
-                  color: root.bar ? root.bar.foreground : Color.foreground
-                  font.family: root.fontFamily
-                  font.pixelSize: Style.font.bodySmall
-                  font.bold: artData ? !artData.is_read : false
-                  wrapMode: Text.Wrap
-                  maximumLineCount: 2
-                  elide: Text.ElideRight
-                }
-
-                // Excerpt snippet
-                Text {
-                  Layout.fillWidth: true
-                  textFormat: Text.PlainText
-                  text: artData ? String(artData.excerpt) : ""
-                  color: Qt.darker(root.bar ? root.bar.foreground : Color.foreground, 1.3)
-                  font.family: root.fontFamily
-                  font.pixelSize: Style.font.caption
-                  wrapMode: Text.Wrap
-                  maximumLineCount: 2
-                  elide: Text.ElideRight
-                }
-              }
-
-              MouseArea {
-                anchors.fill: parent
-                cursorShape: Qt.PointingHandCursor
-                onClicked: function(mouse) {
-                  if (artData) {
-                    if (mouse.modifiers & Qt.ShiftModifier) {
-                      if (artData.url) Qt.openUrlExternally(artData.url)
-                    } else {
-                      root.activeArticle = artData
-                      root.showReaderModal = true
-                    }
-                    if (artData.id && !artData.is_read) root.sendCmd("--mark-read-single", artData.id)
-                  }
-                }
-              }
-            }
-          }
-        }
-
-        // ---------- Actions Section ----------
-        PanelSeparator {
-          foreground: root.bar ? root.bar.foreground : Color.foreground
-        }
-
-        Column {
-          width: parent.width
-          spacing: Style.space(6)
 
           RowLayout {
             width: parent.width
@@ -588,401 +900,433 @@ Panel {
             Button {
               Layout.fillWidth: true
               text: "Mark All Read"
-              onClicked: root.sendCmd("--mark-read")
+              bordered: true
+              foreground: root.foreground
+              accent: root.accent
+              fontFamily: root.fontFamily
+              fontSize: Style.font.caption
+              onClicked: root.sendCmd("--mark-all-read")
             }
 
             Button {
               Layout.fillWidth: true
-              text: "Refresh"
-              onClicked: {
-                if (!engineProc.running) engineProc.running = true
-              }
+              text: root.isLoading ? "Refreshing..." : "Refresh"
+              bordered: true
+              foreground: root.foreground
+              accent: root.accent
+              fontFamily: root.fontFamily
+              fontSize: Style.font.caption
+              onClicked: root.refreshFeed()
             }
 
             Button {
               Layout.fillWidth: true
               text: "omarchy.org"
-              onClicked: Qt.openUrlExternally("https://omarchy.org/news")
+              bordered: true
+              foreground: root.foreground
+              accent: root.accent
+              fontFamily: root.fontFamily
+              fontSize: Style.font.caption
+              onClicked: root.safeOpenUrl("https://omarchy.org/news")
             }
           }
         }
       }
-    }
 
-    // About & Imprint Modal Overlay
-    Rectangle {
-      id: aboutOverlay
-      anchors.fill: parent
-      visible: root.showAboutModal
-      color: Qt.rgba(0.05, 0.05, 0.07, 0.96)
-      z: 99
-
-      MouseArea {
+      // ---------- About & Imprint Modal Overlay ----------
+      Rectangle {
+        id: aboutOverlay
         anchors.fill: parent
-        // Block underlying clicks
-      }
+        visible: root.showAboutModal
+        color: root.popupBackground
+        clip: true
+        z: 99
 
-      Column {
-        anchors.centerIn: parent
-        width: parent.width - Style.space(40)
-        spacing: Style.space(12)
+        MouseArea {
+          anchors.fill: parent
+        }
 
-        Row {
-          width: parent.width
-          Item {
-            width: parent.width - closeAboutBtn.implicitWidth
-            implicitHeight: aboutTitleText.implicitHeight
+        Flickable {
+          anchors.fill: parent
+          anchors.margins: Style.space(16)
+          clip: true
+          contentWidth: width
+          contentHeight: aboutCardColumn.implicitHeight
+          boundsBehavior: Flickable.StopAtBounds
+          flickableDirection: Flickable.VerticalFlick
+          interactive: contentHeight > height
+          QQC.ScrollBar.vertical: QQC.ScrollBar { policy: QQC.ScrollBar.AsNeeded }
 
-            Row {
+          Column {
+            id: aboutCardColumn
+            width: parent.width
+            spacing: Style.space(12)
+
+            RowLayout {
+              width: parent.width
               spacing: Style.space(8)
-              anchors.verticalCenter: parent.verticalCenter
 
               Text {
-                textFormat: Text.PlainText
                 id: aboutTitleText
+                Layout.fillWidth: true
+                Layout.minimumWidth: 0
+                textFormat: Text.PlainText
                 text: root.pluginName
-                color: root.bar ? root.bar.foreground : Color.foreground
+                color: root.foreground
                 font.family: root.fontFamily
                 font.pixelSize: Style.font.title
                 font.bold: true
+                elide: Text.ElideRight
               }
 
               Rectangle {
                 visible: root.pluginVerified
-                implicitWidth: verifBadgeText.implicitWidth + Style.space(8)
+                implicitWidth: verifBadgeText.implicitWidth + Style.space(10)
                 implicitHeight: Style.space(18)
-                radius: Style.space(4)
-                color: Qt.rgba(0.13, 0.77, 0.37, 0.18)
-                border.color: "#22c55e"
+                radius: Style.cornerRadius
+                color: root.selectedFill
+                border.color: root.accent
                 border.width: 1
-                anchors.verticalCenter: parent.verticalCenter
 
                 Text {
-                  textFormat: Text.PlainText
                   id: verifBadgeText
                   anchors.centerIn: parent
+                  textFormat: Text.PlainText
                   text: "VERIFIED"
                   font.family: root.fontFamily
-                  font.pixelSize: Style.font.caption - 2
+                  font.pixelSize: Style.font.tiny || 9
                   font.bold: true
-                  color: "#22c55e"
+                  color: root.accent
                 }
               }
-            }
-          }
 
-          Button {
-            id: closeAboutBtn
-            text: "✕"
-            bordered: true
-            foreground: root.bar ? root.bar.foreground : Color.foreground
-            fontFamily: root.fontFamily
-            fontSize: Style.font.caption
-            onClicked: root.showAboutModal = false
-          }
-        }
-
-        Text {
-          textFormat: Text.PlainText
-          width: parent.width
-          wrapMode: Text.WordWrap
-          text: "Sürüm: " + root.pluginVersion + "\nGeliştirici: " + root.pluginAuthor + "\nLisans: " + root.pluginLicense + "\n\n" + root.pluginDescription
-          color: root.bar ? root.bar.foreground : Color.foreground
-          opacity: 0.85
-          font.family: root.fontFamily
-          font.pixelSize: Style.font.caption
-          lineHeight: 1.3
-        }
-
-        PanelSeparator {
-          width: parent.width
-          foreground: root.bar ? root.bar.foreground : Color.foreground
-        }
-
-        Button {
-          width: parent.width
-          text: "GitHub / Contact"
-          iconText: "󰊤"
-          bordered: true
-          foreground: root.bar ? root.bar.foreground : Color.foreground
-          accent: Color.accent
-          fontFamily: root.fontFamily
-          fontSize: Style.font.caption
-          onClicked: Qt.openUrlExternally("https://github.com/ozdil")
-        }
-
-        Button {
-          width: parent.width
-          text: "Documentation & Repository"
-          iconText: ""
-          bordered: true
-          foreground: root.bar ? root.bar.foreground : Color.foreground
-          accent: Color.accent
-          fontFamily: root.fontFamily
-          fontSize: Style.font.caption
-          onClicked: Qt.openUrlExternally("https://github.com/ozdil/omarchy-omacom-news")
-        }
-
-        Button {
-          width: parent.width
-          text: "Buy Me a Coffee"
-          iconText: ""
-          bordered: true
-          foreground: "#000000"
-          color: "#FFDD00"
-          fontFamily: root.fontFamily
-          fontSize: Style.font.caption
-          onClicked: Qt.openUrlExternally("https://buymeacoffee.com/ozdil")
-        }
-      }
-    }
-
-    // ---------- In-Panel Reader Modal with Jev AI Summary ----------
-    Rectangle {
-      id: readerModal
-      anchors.fill: parent
-      visible: root.showReaderModal && root.activeArticle !== null
-      color: Qt.rgba(0.04, 0.04, 0.06, 0.98)
-      z: 98
-
-      MouseArea {
-        anchors.fill: parent
-        // Prevent clicking background items
-      }
-
-      ColumnLayout {
-        anchors.fill: parent
-        anchors.margins: Style.space(16)
-        spacing: Style.space(10)
-
-        // Top Navigation Bar
-        RowLayout {
-          Layout.fillWidth: true
-          spacing: Style.space(8)
-
-          // Category Badge
-          Rectangle {
-            implicitWidth: catBadgeText.implicitWidth + Style.space(12)
-            implicitHeight: Style.space(20)
-            radius: Style.space(4)
-            color: Color.accent
-
-            Text {
-              id: catBadgeText
-              anchors.centerIn: parent
-              textFormat: Text.PlainText
-              text: root.activeArticle ? String(root.activeArticle.category || "News").toUpperCase() : "NEWS"
-              font.family: root.fontFamily
-              font.pixelSize: Style.font.caption
-              font.bold: true
-              color: root.bar ? root.bar.background : Color.background
-            }
-          }
-
-          Text {
-            textFormat: Text.PlainText
-            text: root.activeArticle ? (root.activeArticle.date + " • " + (root.activeArticle.author || "Omarchy Core")) : ""
-            color: Qt.darker(root.bar ? root.bar.foreground : Color.foreground, 1.4)
-            font.family: root.fontFamily
-            font.pixelSize: Style.font.caption
-            Layout.fillWidth: true
-            elide: Text.ElideRight
-          }
-
-          Button {
-            text: "✕ Close (Esc)"
-            bordered: true
-            foreground: root.bar ? root.bar.foreground : Color.foreground
-            fontFamily: root.fontFamily
-            fontSize: Style.font.caption
-            onClicked: root.showReaderModal = false
-          }
-        }
-
-        // Headline
-        Text {
-          Layout.fillWidth: true
-          textFormat: Text.PlainText
-          text: root.activeArticle ? String(root.activeArticle.title) : ""
-          color: root.bar ? root.bar.foreground : Color.foreground
-          font.family: root.fontFamily
-          font.pixelSize: Style.font.heading
-          font.bold: true
-          wrapMode: Text.Wrap
-          maximumLineCount: 3
-          elide: Text.ElideRight
-        }
-
-        // Jev AI Executive Summary Card (TL;DR)
-        Rectangle {
-          Layout.fillWidth: true
-          implicitHeight: jevCol.implicitHeight + Style.space(16)
-          radius: Style.space(6)
-          color: Qt.rgba(0.12, 0.16, 0.22, 0.8)
-          border.color: Qt.rgba(0.3, 0.6, 0.9, 0.4)
-          border.width: 1
-
-          ColumnLayout {
-            id: jevCol
-            anchors.fill: parent
-            anchors.margins: Style.space(10)
-            spacing: Style.space(6)
-
-            RowLayout {
-              Layout.fillWidth: true
-              spacing: Style.space(6)
-
-              Text {
-                textFormat: Text.PlainText
-                text: ""
-                font.family: root.fontFamily
-                font.pixelSize: Style.font.caption
-                color: "#60a5fa"
-              }
-
-              Text {
-                text: "Jev AI Summary & Analysis"
-                textFormat: Text.PlainText
-                font.family: root.fontFamily
-                font.pixelSize: Style.font.caption
-                font.bold: true
-                color: "#93c5fd"
-              }
-
-              Item { Layout.fillWidth: true }
-
-              Text {
-                text: "[Verified Feed]"
-                textFormat: Text.PlainText
-                font.family: root.fontFamily
-                font.pixelSize: Style.font.caption
-                color: "#34d399"
+              Button {
+                id: closeAboutBtn
+                text: "✕"
+                tooltipText: "Close (Esc)"
+                bordered: true
+                foreground: root.foreground
+                accent: root.accent
+                fontFamily: root.fontFamily
+                fontSize: Style.font.caption
+                onClicked: root.showAboutModal = false
               }
             }
 
             Text {
-              Layout.fillWidth: true
+              width: parent.width
               textFormat: Text.PlainText
-              text: root.activeArticle ? String(root.activeArticle.excerpt || "No summary available.") : ""
+              wrapMode: Text.WordWrap
+              text: "Version: " + root.pluginVersion + "\nDeveloper: " + root.pluginAuthor + "\nLicense: " + root.pluginLicense + "\n\n" + root.pluginDescription
+              color: root.textSecondary
               font.family: root.fontFamily
               font.pixelSize: Style.font.caption
               lineHeight: 1.35
-              color: "#e2e8f0"
-              wrapMode: Text.Wrap
+            }
+
+            PanelSeparator {
+              width: parent.width
+              foreground: root.foreground
+            }
+
+            Button {
+              width: parent.width
+              text: "GitHub / Contact"
+              iconText: "\uf09b"
+              bordered: true
+              foreground: root.foreground
+              accent: root.accent
+              fontFamily: root.fontFamily
+              fontSize: Style.font.caption
+              onClicked: root.safeOpenUrl("https://github.com/ozdil")
+            }
+
+            Button {
+              width: parent.width
+              text: "Documentation & Repository"
+              iconText: "\uf02d"
+              bordered: true
+              foreground: root.foreground
+              accent: root.accent
+              fontFamily: root.fontFamily
+              fontSize: Style.font.caption
+              onClicked: root.safeOpenUrl("https://github.com/ozdil/omarchy-omacom-news")
+            }
+
+            Button {
+              width: parent.width
+              text: "Buy Me a Coffee"
+              iconText: "\uf0f4"
+              bordered: true
+              foreground: root.foreground
+              accent: root.warning
+              fontFamily: root.fontFamily
+              fontSize: Style.font.caption
+              onClicked: root.safeOpenUrl("https://buymeacoffee.com/ozdil")
             }
           }
         }
+      }
 
-        // Article Content Scroll Area
-        Flickable {
-          Layout.fillWidth: true
-          Layout.fillHeight: true
-          contentWidth: width
-          contentHeight: contentCol.implicitHeight
-          clip: true
+      // ---------- In-Panel Reader Modal ----------
+      Rectangle {
+        id: readerModal
+        anchors.fill: parent
+        visible: root.showReaderModal && root.activeArticle !== null
+        color: root.popupBackground
+        clip: true
+        z: 98
 
-          ColumnLayout {
-            id: contentCol
-            width: parent.width
-            spacing: Style.space(12)
+        MouseArea {
+          anchors.fill: parent
+        }
 
-            Text {
-              Layout.fillWidth: true
-              textFormat: Text.PlainText
-              text: root.activeArticle ? (root.activeArticle.excerpt || "Article details are loading or available at external source.") : ""
-              font.family: root.fontFamily
-              font.pixelSize: Style.font.bodySmall
-              color: root.bar ? root.bar.foreground : Color.foreground
-              wrapMode: Text.Wrap
-              lineHeight: 1.4
+        ColumnLayout {
+          anchors.fill: parent
+          anchors.margins: Style.space(16)
+          spacing: Style.space(10)
+
+          // Top Navigation Bar
+          RowLayout {
+            Layout.fillWidth: true
+            spacing: Style.space(8)
+
+            Rectangle {
+              implicitWidth: catBadgeText.implicitWidth + Style.space(12)
+              implicitHeight: Style.space(20)
+              radius: Style.cornerRadius
+              color: root.accent
+
+              Text {
+                id: catBadgeText
+                anchors.centerIn: parent
+                textFormat: Text.PlainText
+                text: root.activeArticle ? String(root.activeArticle.category || "News").toUpperCase() : "NEWS"
+                font.family: root.fontFamily
+                font.pixelSize: Style.font.caption
+                font.bold: true
+                color: root.background
+              }
             }
 
             Text {
-              Layout.fillWidth: true
               textFormat: Text.PlainText
-              text: "Published for the Omarchy community distribution channel. For the full release notes, pull requests, and commit logs, you can open this article directly in your default browser."
+              text: root.activeArticle ? ((root.activeArticle.date || "") + " • " + (root.activeArticle.author || "Omarchy Core")) : ""
+              color: root.textTertiary
               font.family: root.fontFamily
               font.pixelSize: Style.font.caption
-              color: Qt.darker(root.bar ? root.bar.foreground : Color.foreground, 1.6)
-              wrapMode: Text.Wrap
-              lineHeight: 1.3
+              Layout.fillWidth: true
+              Layout.minimumWidth: 0
+              elide: Text.ElideRight
+            }
+
+            Button {
+              text: "✕ Close (Esc)"
+              bordered: true
+              foreground: root.foreground
+              accent: root.accent
+              fontFamily: root.fontFamily
+              fontSize: Style.font.caption
+              onClicked: root.showReaderModal = false
             }
           }
-        }
 
-        // Bottom Action Bar
-        PanelSeparator {
-          Layout.fillWidth: true
-          foreground: root.bar ? root.bar.foreground : Color.foreground
-        }
-
-        RowLayout {
-          Layout.fillWidth: true
-          spacing: Style.space(8)
-
-          Button {
+          // Headline
+          Text {
             Layout.fillWidth: true
-            text: "Open in Browser (o)"
-            iconText: "󰅖"
-            bordered: true
-            foreground: root.bar ? root.bar.foreground : Color.foreground
-            accent: Color.accent
-            fontFamily: root.fontFamily
-            fontSize: Style.font.caption
-            onClicked: {
-              if (root.activeArticle && root.activeArticle.url) {
-                Qt.openUrlExternally(root.activeArticle.url)
+            Layout.minimumWidth: 0
+            textFormat: Text.PlainText
+            text: root.activeArticle && root.activeArticle.title ? String(root.activeArticle.title) : ""
+            color: root.foreground
+            font.family: root.fontFamily
+            font.pixelSize: Style.font.heading
+            font.bold: true
+            wrapMode: Text.Wrap
+            maximumLineCount: 3
+            elide: Text.ElideRight
+          }
+
+          // Feed Summary Card
+          Rectangle {
+            Layout.fillWidth: true
+            implicitHeight: summaryCol.implicitHeight + Style.space(16)
+            radius: Style.cornerRadius
+            color: root.subtleFill
+            border.color: root.accent
+            border.width: 1
+
+            ColumnLayout {
+              id: summaryCol
+              anchors.fill: parent
+              anchors.margins: Style.space(10)
+              spacing: Style.space(6)
+
+              RowLayout {
+                Layout.fillWidth: true
+                spacing: Style.space(6)
+
+                Text {
+                  textFormat: Text.PlainText
+                  text: "\uf0e7"
+                  font.family: root.fontFamily
+                  font.pixelSize: Style.font.caption
+                  color: root.accent
+                }
+
+                Text {
+                  text: "Dispatch Summary"
+                  textFormat: Text.PlainText
+                  font.family: root.fontFamily
+                  font.pixelSize: Style.font.caption
+                  font.bold: true
+                  color: root.foreground
+                }
+
+                Item { Layout.fillWidth: true }
+
+                Text {
+                  text: "[Feed Excerpt]"
+                  textFormat: Text.PlainText
+                  font.family: root.fontFamily
+                  font.pixelSize: Style.font.caption
+                  color: root.textTertiary
+                }
+              }
+
+              Text {
+                Layout.fillWidth: true
+                Layout.minimumWidth: 0
+                textFormat: Text.PlainText
+                text: root.activeArticle && root.activeArticle.excerpt ? String(root.activeArticle.excerpt) : "No summary available."
+                font.family: root.fontFamily
+                font.pixelSize: Style.font.bodySmall
+                lineHeight: 1.4
+                color: root.foreground
+                wrapMode: Text.Wrap
               }
             }
           }
 
-          Button {
-            implicitWidth: Style.space(110)
-            text: "Copy Link (c)"
-            iconText: ""
-            bordered: true
-            foreground: root.bar ? root.bar.foreground : Color.foreground
-            fontFamily: root.fontFamily
-            fontSize: Style.font.caption
-            onClicked: {
-              if (root.activeArticle && root.activeArticle.url) {
-                root.sendCmd("--copy-url", root.activeArticle.url)
-                root.triggerToast("URL copied to clipboard")
+          // Article Metadata & Hint Scroll Area
+          Flickable {
+            id: readerBodyFlick
+            Layout.fillWidth: true
+            Layout.fillHeight: true
+            contentWidth: width
+            contentHeight: contentCol.implicitHeight
+            clip: true
+            boundsBehavior: Flickable.StopAtBounds
+            flickableDirection: Flickable.VerticalFlick
+            interactive: contentHeight > height
+            QQC.ScrollBar.vertical: QQC.ScrollBar { policy: QQC.ScrollBar.AsNeeded }
+
+            ColumnLayout {
+              id: contentCol
+              width: readerBodyFlick.width
+              spacing: Style.space(10)
+
+              Text {
+                Layout.fillWidth: true
+                Layout.minimumWidth: 0
+                textFormat: Text.PlainText
+                text: {
+                  var host = root.activeArticle ? root.urlHost(root.activeArticle.url) : ""
+                  return host !== "" ? ("Source: " + host) : "Source: Built-in snapshot"
+                }
+                font.family: root.fontFamily
+                font.pixelSize: Style.font.caption
+                font.bold: true
+                color: root.textSecondary
+                elide: Text.ElideRight
               }
+
+              Text {
+                Layout.fillWidth: true
+                Layout.minimumWidth: 0
+                textFormat: Text.PlainText
+                text: "Published for the Omarchy community distribution channel. For full release notes, pull requests, and commit logs, open this dispatch in your default browser."
+                font.family: root.fontFamily
+                font.pixelSize: Style.font.caption
+                color: root.textTertiary
+                wrapMode: Text.Wrap
+                lineHeight: 1.35
+              }
+            }
+          }
+
+          // Bottom Action Bar
+          PanelSeparator {
+            Layout.fillWidth: true
+            foreground: root.foreground
+          }
+
+          RowLayout {
+            Layout.fillWidth: true
+            spacing: Style.space(8)
+
+            Button {
+              Layout.fillWidth: true
+              text: "Open in Browser (o)"
+              iconText: "\uf08e"
+              bordered: true
+              enabled: Boolean(root.activeArticle && root.isSafeHttpsUrl(root.activeArticle.url))
+              foreground: root.foreground
+              accent: root.accent
+              fontFamily: root.fontFamily
+              fontSize: Style.font.caption
+              onClicked: root.safeOpenUrl(root.activeArticle.url)
+            }
+
+            Button {
+              Layout.fillWidth: true
+              text: "Copy Link (c)"
+              iconText: "\uf0c5"
+              bordered: true
+              enabled: Boolean(root.activeArticle && root.isSafeHttpsUrl(root.activeArticle.url))
+              foreground: root.foreground
+              accent: root.accent
+              fontFamily: root.fontFamily
+              fontSize: Style.font.caption
+              onClicked: root.copyArticleUrl(root.activeArticle.url)
             }
           }
         }
       }
-    }
 
-    // ---------- In-Panel Toast Notification ----------
-    Rectangle {
-      anchors.bottom: parent.bottom
-      anchors.bottomMargin: Style.space(16)
-      anchors.horizontalCenter: parent.horizontalCenter
-      width: Math.min(parent.width - Style.space(32), toastText.implicitWidth + Style.space(24))
-      implicitHeight: toastText.implicitHeight + Style.space(12)
-      radius: Style.space(6)
-      color: root.bar ? root.bar.foreground : Color.foreground
-      opacity: root.showToast ? 0.95 : 0.0
-      visible: opacity > 0.0
-      z: 100
+      // ---------- In-Panel Toast Notification ----------
+      Rectangle {
+        anchors.bottom: parent.bottom
+        anchors.bottomMargin: Style.space(16)
+        anchors.horizontalCenter: parent.horizontalCenter
+        width: Math.min(parent.width - Style.space(32), toastText.implicitWidth + Style.space(24))
+        implicitHeight: toastText.implicitHeight + Style.space(12)
+        radius: Style.cornerRadius
+        color: root.foreground
+        opacity: root.showToast ? 0.95 : 0.0
+        visible: opacity > 0.0
+        z: 100
 
-      Behavior on opacity {
-        NumberAnimation { duration: 150 }
+        Behavior on opacity {
+          NumberAnimation { duration: 150 }
+        }
+
+        Text {
+          id: toastText
+          anchors.left: parent.left
+          anchors.right: parent.right
+          anchors.verticalCenter: parent.verticalCenter
+          anchors.leftMargin: Style.space(12)
+          anchors.rightMargin: Style.space(12)
+          horizontalAlignment: Text.AlignHCenter
+          textFormat: Text.PlainText
+          text: root.toastMessage
+          color: root.background
+          font.family: root.fontFamily
+          font.pixelSize: Style.font.caption
+          font.bold: true
+          elide: Text.ElideRight
+        }
       }
-
-      Text {
-        id: toastText
-        anchors.centerIn: parent
-        textFormat: Text.PlainText
-        text: root.toastMessage
-        color: root.bar ? root.bar.background : Color.background
-        font.family: root.fontFamily
-        font.pixelSize: Style.font.caption
-        font.bold: true
-      }
-    }
     }
   }
 }

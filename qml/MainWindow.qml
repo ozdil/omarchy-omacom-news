@@ -1,6 +1,6 @@
 import QtQuick
 import QtQuick.Layouts
-import QtQuick.Controls
+import QtQuick.Controls as QQC
 import Quickshell
 import Quickshell.Io
 import "theme"
@@ -14,13 +14,19 @@ Item {
     property string latestRelease: ""
     property bool isSystemUpdated: true
     property var articles: []
-    property string currentCategory: "ALL" // "ALL", "NEWS", "RELEASE", "FOUNDATION"
+    property bool isLoading: false
+    property bool hasLoaded: false
+    property string loadError: ""
+    property string lastActionArg: ""
+    property string currentCategory: "ALL" // "ALL", "NEWS", "RELEASE", "FOUNDATION", "DISTRO", "ECOSYSTEM"
     property string searchQuery: ""
     property var activeArticle: null
     property bool showReaderModal: false
+    property string toastMessage: ""
+    property bool showToast: false
 
     readonly property string enginePath: {
-        var base = Qt.resolvedUrl(".").toString().replace(/^file:\/\//, "");
+        var base = decodeURIComponent(Qt.resolvedUrl(".").toString().replace(/^file:\/\//, ""));
         var parent = base.replace(/\/qml\/?$/, "");
         return parent + "/omacomnews-engine";
     }
@@ -41,9 +47,9 @@ Item {
             if (root.currentCategory === "NEWS" && a.category === "Release") continue;
 
             if (query.length > 0) {
-                var titleMatch = (a.title || "").toLowerCase().indexOf(query) !== -1;
-                var excerptMatch = (a.excerpt || "").toLowerCase().indexOf(query) !== -1;
-                var authorMatch = (a.author || "").toLowerCase().indexOf(query) !== -1;
+                var titleMatch = String(a.title || "").toLowerCase().indexOf(query) !== -1;
+                var excerptMatch = String(a.excerpt || "").toLowerCase().indexOf(query) !== -1;
+                var authorMatch = String(a.author || "").toLowerCase().indexOf(query) !== -1;
                 if (!titleMatch && !excerptMatch && !authorMatch) continue;
             }
 
@@ -52,55 +58,161 @@ Item {
         return list;
     }
 
+    function isSafeHttpsUrl(rawUrl) {
+        if (typeof rawUrl !== "string") return false;
+        var u = rawUrl.trim();
+        if (u.length === 0 || u.length > 2048) return false;
+        if (/[\s\x00-\x1f\x7f-\x9f\xa0\u200b-\u200f\u2028-\u202e\u2066-\u2069\ufeff\\]/.test(u)) return false;
+        var m = u.match(/^https:\/\/([a-z0-9](?:[a-z0-9.-]{0,251}[a-z0-9])?)(?::(\d{1,5}))?(?:[/?#].*)?$/i);
+        if (!m) return false;
+        if (m[1].indexOf("..") !== -1) return false;
+        if (m[2]) {
+            var port = parseInt(m[2], 10);
+            if (isNaN(port) || port < 1 || port > 65535) return false;
+        }
+        return true;
+    }
+
+    function urlHost(rawUrl) {
+        if (!root.isSafeHttpsUrl(rawUrl)) return "";
+        var m = String(rawUrl).trim().match(/^https:\/\/([^/?#:]+)/i);
+        return m ? m[1] : "";
+    }
+
+    function triggerToast(msg) {
+        root.toastMessage = msg;
+        root.showToast = true;
+        toastTimer.restart();
+    }
+
     function refresh() {
-        if (!engineProc.running) {
-            engineProc.running = true;
+        if (engineProc.running) return;
+        root.isLoading = true;
+        root.loadError = "";
+        engineProc.running = true;
+    }
+
+    function markReadLocally(id) {
+        if (!id || !root.articles) return;
+        var changed = false;
+        var next = [];
+        for (var i = 0; i < root.articles.length; i++) {
+            var item = root.articles[i];
+            if (item && item.id === id && !item.is_read) {
+                next.push(Object.assign({}, item, { is_read: true }));
+                changed = true;
+            } else {
+                next.push(item);
+            }
+        }
+        if (changed) {
+            root.articles = next;
+            root.unreadCount = Math.max(0, root.unreadCount - 1);
         }
     }
 
     function markRead(id) {
-        actionProc.command = [root.enginePath, "--mark-read-single", id];
+        if (!id || actionProc.running) return;
+        root.markReadLocally(id);
+        root.lastActionArg = "--mark-read-single";
+        actionProc.command = [root.enginePath, "--mark-read-single", String(id)];
         actionProc.running = true;
     }
 
     function markAllRead() {
+        if (actionProc.running) return;
+        root.lastActionArg = "--mark-all-read";
         actionProc.command = [root.enginePath, "--mark-all-read"];
         actionProc.running = true;
     }
 
-    function openUrl(url) {
-        if (!url) return;
-        var u = String(url).trim().toLowerCase();
-        if (u.indexOf("http://") === 0 || u.indexOf("https://") === 0) {
-            Qt.openUrlExternally(url);
+    function copyUrl(url) {
+        if (!root.isSafeHttpsUrl(url)) {
+            root.triggerToast("Invalid or non-HTTPS URL blocked");
+            return;
         }
+        if (actionProc.running) return;
+        root.lastActionArg = "--copy-url";
+        actionProc.command = [root.enginePath, "--copy-url", String(url).trim()];
+        actionProc.running = true;
+        root.triggerToast("URL copied to clipboard");
+    }
+
+    function openUrl(url) {
+        if (!root.isSafeHttpsUrl(url)) {
+            root.triggerToast("Invalid or non-HTTPS URL blocked");
+            return false;
+        }
+        Qt.openUrlExternally(String(url).trim());
+        return true;
     }
 
     Process {
         id: engineProc
         command: [root.enginePath, "--json"]
+        property string stdoutBuf: ""
+        property string stderrBuf: ""
+        onStarted: {
+            stdoutBuf = "";
+            stderrBuf = "";
+            root.isLoading = true;
+        }
         stdout: StdioCollector {
             waitForEnd: true
             onStreamFinished: {
-                try {
-                    var raw = String(text || "").slice(0, 1048576);
-                    var data = JSON.parse(raw || "{}");
-                    root.totalCount = Number(data.total) || 0;
-                    root.unreadCount = Number(data.unread) || 0;
-                    root.installedVersion = data.installed_version || "";
-                    root.latestRelease = data.latest_release || "";
-                    root.isSystemUpdated = data.is_system_updated !== undefined ? data.is_system_updated : true;
-                    root.articles = data.articles || [];
-                } catch(e) {
-                    console.warn("Failed to parse omacomnews json:", e);
-                }
+                engineProc.stdoutBuf = String(text || "").slice(0, 1048576);
+            }
+        }
+        stderr: StdioCollector {
+            waitForEnd: true
+            onStreamFinished: {
+                engineProc.stderrBuf = String(text || "").slice(0, 1024).trim();
+            }
+        }
+        onExited: function(exitCode) {
+            root.isLoading = false;
+            if (exitCode !== 0) {
+                root.loadError = engineProc.stderrBuf !== "" ? engineProc.stderrBuf : "Unable to load news feed engine.";
+                root.hasLoaded = true;
+                return;
+            }
+            try {
+                var data = JSON.parse(engineProc.stdoutBuf || "{}");
+                root.totalCount = Number(data.total) || 0;
+                root.unreadCount = Number(data.unread) || 0;
+                root.installedVersion = String(data.installed_version || "");
+                root.latestRelease = String(data.latest_release || "");
+                root.isSystemUpdated = data.is_system_updated !== undefined ? Boolean(data.is_system_updated) : true;
+                root.articles = Array.isArray(data.articles) ? data.articles : [];
+                root.loadError = "";
+                root.hasLoaded = true;
+            } catch (e) {
+                root.loadError = "Invalid response received from omacomnews-engine.";
+                root.hasLoaded = true;
             }
         }
     }
 
     Process {
         id: actionProc
-        onExited: root.refresh()
+        onExited: function(exitCode) {
+            var arg = root.lastActionArg;
+            root.lastActionArg = "";
+            if (exitCode !== 0) {
+                root.triggerToast("Action failed (" + exitCode + ")");
+                return;
+            }
+            if (arg === "--mark-all-read" || arg === "--mark-read-single") {
+                root.refresh();
+            }
+        }
+    }
+
+    Timer {
+        id: toastTimer
+        interval: 2200
+        repeat: false
+        onTriggered: root.showToast = false
     }
 
     Component.onCompleted: refresh()
@@ -134,25 +246,29 @@ Item {
                 }
 
                 ColumnLayout {
+                    Layout.fillWidth: true
+                    Layout.minimumWidth: 0
                     spacing: 2
                     Text {
+                        Layout.fillWidth: true
                         textFormat: Text.PlainText
                         text: "OMANEWS COMMUNITY DISPATCH"
                         font.family: Theme.fontFamily
                         font.pixelSize: 15
                         font.bold: true
                         color: Theme.textMain
+                        elide: Text.ElideRight
                     }
                     Text {
+                        Layout.fillWidth: true
                         textFormat: Text.PlainText
                         text: "Omarchy Core Dispatches, Releases & Ecosystem Feeds"
                         font.family: Theme.fontFamily
                         font.pixelSize: 11
                         color: Theme.textMuted
+                        elide: Text.ElideRight
                     }
                 }
-
-                Item { Layout.fillWidth: true }
 
                 // System Version Pill
                 Rectangle {
@@ -160,7 +276,7 @@ Item {
                     implicitWidth: verRow.implicitWidth + 20
                     radius: Theme.radiusSm
                     color: Theme.bgCard
-                    border.color: Theme.border
+                    border.color: root.isSystemUpdated ? Theme.border : Theme.accentWarning
                     border.width: 1
 
                     RowLayout {
@@ -170,7 +286,7 @@ Item {
 
                         Text {
                             textFormat: Text.PlainText
-                            text: "Omarchy " + (root.installedVersion || "4.0.4-1")
+                            text: root.installedVersion ? ("Omarchy " + root.installedVersion) : "Omarchy"
                             font.family: Theme.monoFont
                             font.pixelSize: 11
                             color: Theme.textMain
@@ -220,6 +336,7 @@ Item {
                     MouseArea {
                         id: markAllArea
                         anchors.fill: parent
+                        hoverEnabled: true
                         cursorShape: Qt.PointingHandCursor
                         onClicked: root.markAllRead()
                     }
@@ -267,6 +384,7 @@ Item {
                 color: Theme.bgSurface
                 border.color: Theme.border
                 border.width: 1
+                clip: true
 
                 RowLayout {
                     id: catTabRow
@@ -284,26 +402,35 @@ Item {
                         ]
 
                         delegate: Rectangle {
+                            required property var modelData
+                            readonly property bool isCurrent: root.currentCategory === modelData.id
                             height: 26
                             implicitWidth: tabLabel.implicitWidth + 16
                             radius: Theme.radiusSm
-                            color: root.currentCategory === modelData.id ? Theme.bgCardHover : "transparent"
+                            color: isCurrent ? Theme.bgCardHover : (tabArea.containsMouse ? Theme.bgCard : "transparent")
+                            border.color: isCurrent ? Theme.borderLight : "transparent"
+                            border.width: 1
 
                             Text {
-                                textFormat: Text.PlainText
                                 id: tabLabel
+                                textFormat: Text.PlainText
                                 anchors.centerIn: parent
                                 text: modelData.name
                                 font.family: Theme.fontFamily
                                 font.pixelSize: 11
-                                font.bold: root.currentCategory === modelData.id
-                                color: root.currentCategory === modelData.id ? Theme.textMain : Theme.textMuted
+                                font.bold: isCurrent
+                                color: isCurrent ? Theme.textMain : Theme.textMuted
                             }
 
                             MouseArea {
+                                id: tabArea
                                 anchors.fill: parent
+                                hoverEnabled: true
                                 cursorShape: Qt.PointingHandCursor
-                                onClicked: root.currentCategory = modelData.id
+                                onClicked: {
+                                    root.currentCategory = modelData.id;
+                                    newsListView.contentY = 0;
+                                }
                             }
                         }
                     }
@@ -313,6 +440,7 @@ Item {
             // Search Bar
             Rectangle {
                 Layout.fillWidth: true
+                Layout.minimumWidth: 160
                 height: 34
                 radius: Theme.radiusSm
                 color: Theme.bgSurface
@@ -341,11 +469,36 @@ Item {
                         color: Theme.textMain
                         verticalAlignment: TextEdit.AlignVCenter
                         placeholderText: "Search news dispatches, release notes, authors..."
-                        placeholderTextColor: Theme.textDim
+                        placeholderTextColor: Theme.textMuted
                         maxLength: 128
                         onTextChanged: root.searchQuery = text
                     }
                 }
+            }
+        }
+
+        // Error Banner
+        Rectangle {
+            visible: root.loadError !== ""
+            Layout.fillWidth: true
+            implicitHeight: errBannerText.implicitHeight + 16
+            radius: Theme.radiusSm
+            color: Qt.rgba(Theme.accentDanger.r, Theme.accentDanger.g, Theme.accentDanger.b, 0.14)
+            border.color: Theme.accentDanger
+            border.width: 1
+
+            Text {
+                id: errBannerText
+                anchors.left: parent.left
+                anchors.right: parent.right
+                anchors.verticalCenter: parent.verticalCenter
+                anchors.margins: 10
+                textFormat: Text.PlainText
+                text: root.loadError
+                font.family: Theme.fontFamily
+                font.pixelSize: 12
+                color: Theme.accentDanger
+                wrapMode: Text.WordWrap
             }
         }
 
@@ -364,15 +517,33 @@ Item {
                 anchors.fill: parent
                 anchors.margins: 10
                 spacing: 8
+                clip: true
+                boundsBehavior: Flickable.StopAtBounds
                 model: root.displayArticles
+                QQC.ScrollBar.vertical: QQC.ScrollBar { policy: QQC.ScrollBar.AsNeeded }
 
                 delegate: Rectangle {
+                    required property var modelData
                     width: newsListView.width
                     implicitHeight: articleCol.implicitHeight + 24
                     radius: Theme.radiusSm
-                    color: modelData.is_read ? Theme.bgCard : Theme.bgCardHover
+                    color: cardArea.containsMouse ? Theme.bgCardHover : (modelData.is_read ? Theme.bgCard : Theme.bgCardHover)
                     border.color: modelData.is_read ? Theme.border : Theme.borderLight
                     border.width: 1
+
+                    MouseArea {
+                        id: cardArea
+                        anchors.fill: parent
+                        z: -1
+                        hoverEnabled: true
+                        cursorShape: Qt.PointingHandCursor
+                        onClicked: {
+                            root.activeArticle = modelData;
+                            root.showReaderModal = true;
+                            if (readerFlick) readerFlick.contentY = 0;
+                            if (modelData.id && !modelData.is_read) root.markRead(modelData.id);
+                        }
+                    }
 
                     ColumnLayout {
                         id: articleCol
@@ -394,8 +565,8 @@ Item {
                                 border.width: 1
 
                                 Text {
-                                    textFormat: Text.PlainText
                                     id: catBadgeText
+                                    textFormat: Text.PlainText
                                     anchors.centerIn: parent
                                     text: modelData.category || "News"
                                     font.family: Theme.monoFont
@@ -408,6 +579,7 @@ Item {
                             Text {
                                 textFormat: Text.PlainText
                                 Layout.fillWidth: true
+                                Layout.minimumWidth: 0
                                 text: modelData.title || ""
                                 font.family: Theme.fontFamily
                                 font.pixelSize: 13
@@ -423,6 +595,7 @@ Item {
                                 font.family: Theme.monoFont
                                 font.pixelSize: 11
                                 color: Theme.textMuted
+                                elide: Text.ElideRight
                             }
 
                             // Mark Read Action
@@ -458,6 +631,7 @@ Item {
                                 width: 28
                                 height: 28
                                 radius: Theme.radiusSm
+                                visible: root.isSafeHttpsUrl(modelData.url)
                                 color: openBtnArea.containsMouse ? Theme.bgCardHover : Theme.bgDark
                                 border.color: Theme.border
                                 border.width: 1
@@ -477,8 +651,9 @@ Item {
                                     hoverEnabled: true
                                     cursorShape: Qt.PointingHandCursor
                                     onClicked: {
-                                        root.markRead(modelData.id);
-                                        root.openUrl(modelData.url);
+                                        if (root.openUrl(modelData.url) && modelData.id && !modelData.is_read) {
+                                            root.markRead(modelData.id);
+                                        }
                                     }
                                 }
                             }
@@ -488,6 +663,7 @@ Item {
                         Text {
                             textFormat: Text.PlainText
                             Layout.fillWidth: true
+                            Layout.minimumWidth: 0
                             text: modelData.excerpt || ""
                             font.family: Theme.fontFamily
                             font.pixelSize: 11
@@ -495,18 +671,7 @@ Item {
                             wrapMode: Text.WordWrap
                             maximumLineCount: 2
                             elide: Text.ElideRight
-                        }
-                    }
-
-                    MouseArea {
-                        anchors.fill: parent
-                        z: -1
-                        hoverEnabled: true
-                        cursorShape: Qt.PointingHandCursor
-                        onClicked: {
-                            root.activeArticle = modelData;
-                            root.showReaderModal = true;
-                            root.markRead(modelData.id);
+                            visible: text !== ""
                         }
                     }
                 }
@@ -515,7 +680,9 @@ Item {
                     textFormat: Text.PlainText
                     anchors.centerIn: parent
                     visible: root.displayArticles.length === 0
-                    text: "No articles match the current filter or search criteria."
+                    text: root.isLoading && !root.hasLoaded
+                        ? "Loading Omarchy dispatches & releases..."
+                        : "No articles match the current filter or search criteria."
                     font.family: Theme.fontFamily
                     font.pixelSize: 13
                     color: Theme.textMuted
@@ -531,17 +698,17 @@ Item {
         onActivated: root.showReaderModal = false
     }
 
-    // Full In-App Reader Modal with Jev AI Summary
+    // Full In-App Reader Modal
     Rectangle {
         id: readerModal
         anchors.fill: parent
         visible: root.showReaderModal && root.activeArticle !== null
         color: Qt.rgba(Theme.bgDark.r, Theme.bgDark.g, Theme.bgDark.b, 0.98)
+        clip: true
         z: 100
 
         MouseArea {
             anchors.fill: parent
-            // Block background click events
         }
 
         ColumnLayout {
@@ -561,8 +728,8 @@ Item {
                     color: Theme.accent
 
                     Text {
-                        textFormat: Text.PlainText
                         id: readerCatText
+                        textFormat: Text.PlainText
                         anchors.centerIn: parent
                         text: root.activeArticle ? String(root.activeArticle.category || "News").toUpperCase() : "NEWS"
                         font.family: Theme.monoFont
@@ -574,11 +741,12 @@ Item {
 
                 Text {
                     textFormat: Text.PlainText
-                    text: root.activeArticle ? (root.activeArticle.date + " • " + (root.activeArticle.author || "Omarchy Core")) : ""
+                    text: root.activeArticle ? ((root.activeArticle.date || "") + " • " + (root.activeArticle.author || "Omarchy Core")) : ""
                     font.family: Theme.monoFont
                     font.pixelSize: 12
                     color: Theme.textMuted
                     Layout.fillWidth: true
+                    Layout.minimumWidth: 0
                     elide: Text.ElideRight
                 }
 
@@ -624,25 +792,28 @@ Item {
             Text {
                 textFormat: Text.PlainText
                 Layout.fillWidth: true
-                text: root.activeArticle ? String(root.activeArticle.title) : ""
+                Layout.minimumWidth: 0
+                text: root.activeArticle && root.activeArticle.title ? String(root.activeArticle.title) : ""
                 font.family: Theme.fontFamily
                 font.pixelSize: 20
                 font.bold: true
                 color: Theme.textMain
                 wrapMode: Text.Wrap
+                maximumLineCount: 3
+                elide: Text.ElideRight
             }
 
-            // Jev AI Executive Summary Card
+            // Dispatch Summary Card
             Rectangle {
                 Layout.fillWidth: true
-                implicitHeight: jevCardCol.implicitHeight + 24
+                implicitHeight: summaryCardCol.implicitHeight + 24
                 radius: Theme.radiusMd
-                color: Qt.rgba(0.1, 0.14, 0.2, 0.85)
-                border.color: Qt.rgba(0.3, 0.6, 0.9, 0.4)
+                color: Theme.bgCard
+                border.color: Theme.borderLight
                 border.width: 1
 
                 ColumnLayout {
-                    id: jevCardCol
+                    id: summaryCardCol
                     anchors.fill: parent
                     anchors.margins: 14
                     spacing: 8
@@ -653,76 +824,87 @@ Item {
 
                         Text {
                             textFormat: Text.PlainText
-                            text: ""
+                            text: "\uf0e7"
                             font.family: Theme.iconFont
                             font.pixelSize: 13
-                            color: "#60a5fa"
+                            color: Theme.accent
                         }
 
                         Text {
                             textFormat: Text.PlainText
-                            text: "Jev AI Summary & Analysis"
+                            text: "Dispatch Summary"
                             font.family: Theme.fontFamily
                             font.pixelSize: 12
                             font.bold: true
-                            color: "#93c5fd"
+                            color: Theme.textMain
                         }
 
                         Item { Layout.fillWidth: true }
 
                         Text {
                             textFormat: Text.PlainText
-                            text: "[Omarchy Verified Dispatch]"
+                            text: "[Feed Excerpt]"
                             font.family: Theme.monoFont
                             font.pixelSize: 11
-                            color: "#34d399"
+                            color: Theme.textMuted
                         }
                     }
 
                     Text {
                         textFormat: Text.PlainText
                         Layout.fillWidth: true
-                        text: root.activeArticle ? String(root.activeArticle.excerpt || "No summary available.") : ""
+                        Layout.minimumWidth: 0
+                        text: root.activeArticle && root.activeArticle.excerpt ? String(root.activeArticle.excerpt) : "No summary available."
                         font.family: Theme.fontFamily
-                        font.pixelSize: 12
-                        lineHeight: 1.4
-                        color: "#e2e8f0"
+                        font.pixelSize: 13
+                        lineHeight: 1.45
+                        color: Theme.textMain
                         wrapMode: Text.Wrap
                     }
                 }
             }
 
-            // Full Article Body
+            // Article Metadata & Link Hint
             Flickable {
+                id: readerFlick
                 Layout.fillWidth: true
                 Layout.fillHeight: true
                 contentWidth: width
                 contentHeight: articleBodyCol.implicitHeight
                 clip: true
+                boundsBehavior: Flickable.StopAtBounds
+                flickableDirection: Flickable.VerticalFlick
+                interactive: contentHeight > height
+                QQC.ScrollBar.vertical: QQC.ScrollBar { policy: QQC.ScrollBar.AsNeeded }
 
                 ColumnLayout {
                     id: articleBodyCol
-                    width: parent.width
-                    spacing: 16
+                    width: readerFlick.width
+                    spacing: 12
 
                     Text {
                         textFormat: Text.PlainText
                         Layout.fillWidth: true
-                        text: root.activeArticle ? (root.activeArticle.excerpt || "") : ""
+                        Layout.minimumWidth: 0
+                        text: {
+                            var host = root.activeArticle ? root.urlHost(root.activeArticle.url) : "";
+                            return host !== "" ? ("Source: " + host) : "Source: Built-in snapshot";
+                        }
                         font.family: Theme.fontFamily
-                        font.pixelSize: 13
-                        color: Theme.textMain
-                        wrapMode: Text.Wrap
-                        lineHeight: 1.5
+                        font.pixelSize: 12
+                        font.bold: true
+                        color: Theme.textMuted
+                        elide: Text.ElideRight
                     }
 
                     Text {
                         textFormat: Text.PlainText
                         Layout.fillWidth: true
+                        Layout.minimumWidth: 0
                         text: "Published on the official Omarchy distribution channel. For commit logs, release tags, and discussion, open the full link in your web browser."
                         font.family: Theme.fontFamily
                         font.pixelSize: 12
-                        color: Theme.textDim
+                        color: Theme.textMuted
                         wrapMode: Text.Wrap
                         lineHeight: 1.4
                     }
@@ -738,7 +920,8 @@ Item {
                     implicitWidth: openExtBtnRow.implicitWidth + 24
                     implicitHeight: 36
                     radius: Theme.radiusSm
-                    color: Theme.accent
+                    opacity: root.activeArticle && root.isSafeHttpsUrl(root.activeArticle.url) ? 1.0 : 0.45
+                    color: openExtArea.containsMouse ? Theme.accentHover : Theme.accent
 
                     RowLayout {
                         id: openExtBtnRow
@@ -762,13 +945,12 @@ Item {
                     }
 
                     MouseArea {
+                        id: openExtArea
                         anchors.fill: parent
+                        hoverEnabled: true
+                        enabled: Boolean(root.activeArticle && root.isSafeHttpsUrl(root.activeArticle.url))
                         cursorShape: Qt.PointingHandCursor
-                        onClicked: {
-                            if (root.activeArticle && root.activeArticle.url) {
-                                root.openUrl(root.activeArticle.url);
-                            }
-                        }
+                        onClicked: root.openUrl(root.activeArticle.url)
                     }
                 }
 
@@ -776,7 +958,8 @@ Item {
                     implicitWidth: copyLinkBtnRow.implicitWidth + 24
                     implicitHeight: 36
                     radius: Theme.radiusSm
-                    color: Theme.bgCard
+                    opacity: root.activeArticle && root.isSafeHttpsUrl(root.activeArticle.url) ? 1.0 : 0.45
+                    color: copyLinkArea.containsMouse ? Theme.bgCardHover : Theme.bgCard
                     border.color: Theme.border
                     border.width: 1
 
@@ -801,17 +984,50 @@ Item {
                     }
 
                     MouseArea {
+                        id: copyLinkArea
                         anchors.fill: parent
+                        hoverEnabled: true
+                        enabled: Boolean(root.activeArticle && root.isSafeHttpsUrl(root.activeArticle.url))
                         cursorShape: Qt.PointingHandCursor
-                        onClicked: {
-                            if (root.activeArticle && root.activeArticle.url) {
-                                actionProc.command = [root.enginePath, "--copy-url", root.activeArticle.url];
-                                actionProc.running = true;
-                            }
-                        }
+                        onClicked: root.copyUrl(root.activeArticle.url)
                     }
                 }
             }
+        }
+    }
+
+    // Toast Notification
+    Rectangle {
+        anchors.bottom: parent.bottom
+        anchors.bottomMargin: 24
+        anchors.horizontalCenter: parent.horizontalCenter
+        width: Math.min(parent.width - 48, toastLabel.implicitWidth + 28)
+        implicitHeight: toastLabel.implicitHeight + 16
+        radius: Theme.radiusSm
+        color: Theme.textMain
+        opacity: root.showToast ? 0.95 : 0.0
+        visible: opacity > 0.0
+        z: 120
+
+        Behavior on opacity {
+            NumberAnimation { duration: 150 }
+        }
+
+        Text {
+            id: toastLabel
+            anchors.left: parent.left
+            anchors.right: parent.right
+            anchors.verticalCenter: parent.verticalCenter
+            anchors.leftMargin: 14
+            anchors.rightMargin: 14
+            horizontalAlignment: Text.AlignHCenter
+            textFormat: Text.PlainText
+            text: root.toastMessage
+            color: Theme.bgBase
+            font.family: Theme.fontFamily
+            font.pixelSize: 12
+            font.bold: true
+            elide: Text.ElideRight
         }
     }
 }

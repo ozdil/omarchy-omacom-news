@@ -2,15 +2,23 @@ mod feed;
 mod state;
 mod subproc;
 
-use feed::{get_default_articles, parse_atom_releases, parse_rss, Article};
+use feed::{
+    get_default_articles, is_safe_https_url, is_version_tag, parse_atom_releases, parse_rss,
+    sanitize_plain_text, truncate_chars, Article,
+};
 use serde::{Deserialize, Serialize};
 use state::{load_cache_file, load_state, save_cache_file, save_state};
 use std::collections::HashSet;
 use std::env;
+use std::io::Write;
+use std::process::{Command, ExitCode, Stdio};
 use std::time::{Duration, Instant};
 use subproc::run_cmd_bounded;
 
-#[derive(Serialize, Deserialize, Debug)]
+const USER_AGENT: &str = concat!("OmaNews/", env!("CARGO_PKG_VERSION"), " (Omarchy Linux)");
+const MAX_FEED_BYTES: usize = 1_048_576; // 1 MiB cap
+
+#[derive(Serialize, Deserialize, Debug, PartialEq, Eq)]
 pub struct NewsState {
     pub status: String,
     pub total: usize,
@@ -23,11 +31,73 @@ pub struct NewsState {
     pub articles: Vec<Article>,
 }
 
-#[derive(Serialize, Deserialize, Debug)]
+#[derive(Serialize, Deserialize, Debug, PartialEq, Eq)]
 pub struct StatusOutput {
     pub text: String,
     pub tooltip: String,
     pub class: String,
+}
+
+fn session_env_pairs() -> Vec<(String, String)> {
+    let keys = [
+        "DBUS_SESSION_BUS_ADDRESS",
+        "XDG_RUNTIME_DIR",
+        "WAYLAND_DISPLAY",
+        "DISPLAY",
+        "XAUTHORITY",
+    ];
+    let mut pairs = Vec::new();
+    for key in keys {
+        if let Ok(val) = env::var(key) {
+            if !val.is_empty() {
+                pairs.push((key.to_string(), val));
+            }
+        }
+    }
+    pairs
+}
+
+fn parse_version_tuple(raw: &str) -> Option<Vec<u64>> {
+    let stripped = raw
+        .trim()
+        .trim_start_matches(['v', 'V'])
+        .split('-')
+        .next()
+        .unwrap_or("")
+        .split('+')
+        .next()
+        .unwrap_or("");
+    if stripped.is_empty() {
+        return None;
+    }
+    let mut parts = Vec::new();
+    for seg in stripped.split('.') {
+        if seg.is_empty() || !seg.chars().all(|c| c.is_ascii_digit()) {
+            return None;
+        }
+        parts.push(seg.parse::<u64>().ok()?);
+    }
+    Some(parts)
+}
+
+pub fn is_version_up_to_date(installed: &str, latest: &str) -> bool {
+    let Some(mut inst) = parse_version_tuple(installed) else {
+        return false;
+    };
+    let Some(mut lat) = parse_version_tuple(latest) else {
+        return false;
+    };
+    let max_len = inst.len().max(lat.len());
+    inst.resize(max_len, 0);
+    lat.resize(max_len, 0);
+    inst >= lat
+}
+
+fn is_valid_article_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 256
+        && !id.starts_with("--")
+        && id.chars().all(|c| !c.is_control())
 }
 
 pub fn get_installed_omarchy_version() -> String {
@@ -35,33 +105,53 @@ pub fn get_installed_omarchy_version() -> String {
     if let Some(out) = run_cmd_bounded("/usr/bin/pacman", &["-Q", "omarchy"], &[], deadline, 4096) {
         let text = String::from_utf8_lossy(&out);
         if let Some(ver) = text.split_whitespace().nth(1) {
-            return ver.to_string();
+            return sanitize_plain_text(ver, 64);
         }
     }
-    "4.0.3-1".to_string()
+    String::new()
 }
 
 pub fn fetch_feed_bounded(url: &str, cache_name: &str) -> Option<String> {
-    let deadline = Instant::now() + Duration::from_secs(3);
+    if !is_safe_https_url(url) {
+        return load_cache_file(cache_name);
+    }
+
+    let deadline = Instant::now() + Duration::from_secs(4);
     let output = run_cmd_bounded(
         "/usr/bin/curl",
         &[
-            "-sL",
+            "-sSL",
+            "--fail",
+            "--proto",
+            "=https",
+            "--proto-redir",
+            "=https",
+            "--max-redirs",
+            "5",
+            "--max-filesize",
+            "1048576",
+            "--connect-timeout",
+            "2",
             "--max-time",
             "3",
             "-A",
-            "OmaNews/1.4.2 (Omarchy Linux)",
+            USER_AGENT,
+            "--",
             url,
         ],
         &[],
         deadline,
-        1_048_576, // 1 MiB cap
+        MAX_FEED_BYTES,
     );
 
     if let Some(bytes) = output {
         if !bytes.is_empty() {
             let text = String::from_utf8_lossy(&bytes).to_string();
-            if text.contains("<rss") || text.contains("<feed") || text.contains("<entry") || text.contains("<item") {
+            if text.contains("<rss")
+                || text.contains("<feed")
+                || text.contains("<entry")
+                || text.contains("<item")
+            {
                 save_cache_file(cache_name, &text);
                 return Some(text);
             }
@@ -80,18 +170,13 @@ pub fn get_all_articles() -> (Vec<Article>, String, String, bool) {
         "releases.atom.cache",
     );
     if let Some(xml) = releases_xml {
-        let parsed = parse_atom_releases(&xml);
-        all_articles.extend(parsed);
+        all_articles.extend(parse_atom_releases(&xml));
     }
 
     // 2. Fetch and parse Omarchy official News RSS feed
-    let news_xml = fetch_feed_bounded(
-        "https://omarchy.org/news/rss.xml",
-        "news.rss.cache",
-    );
+    let news_xml = fetch_feed_bounded("https://omarchy.org/news/rss.xml", "news.rss.cache");
     if let Some(xml) = news_xml {
-        let parsed = parse_rss(&xml);
-        all_articles.extend(parsed);
+        all_articles.extend(parse_rss(&xml));
     }
 
     // Fallback to built-in default articles if network and cache are unavailable
@@ -103,8 +188,7 @@ pub fn get_all_articles() -> (Vec<Article>, String, String, bool) {
     let mut seen_ids = HashSet::new();
     let mut deduped = Vec::new();
     for a in all_articles {
-        if !seen_ids.contains(&a.id) {
-            seen_ids.insert(a.id.clone());
+        if seen_ids.insert(a.id.clone()) {
             deduped.push(a);
         }
     }
@@ -119,7 +203,7 @@ pub fn get_all_articles() -> (Vec<Article>, String, String, bool) {
         if a.category == "Release" {
             if let Some(tag) = a.title.split(':').next() {
                 let clean_tag = tag.trim();
-                if clean_tag.starts_with('v') {
+                if is_version_tag(clean_tag) {
                     latest_release = clean_tag.to_string();
                     break;
                 }
@@ -127,7 +211,11 @@ pub fn get_all_articles() -> (Vec<Article>, String, String, bool) {
         }
     }
 
-    let is_updated = installed_ver.starts_with(&latest_release.trim_start_matches('v')[..3]);
+    let is_updated = if installed_ver.is_empty() {
+        true
+    } else {
+        is_version_up_to_date(&installed_ver, &latest_release)
+    };
 
     // Apply read state
     let state = load_state();
@@ -151,13 +239,20 @@ pub fn send_desktop_notification(article: &Article) {
         _ => "OMANEWS DISPATCH",
     };
 
-    let summary = format!("{}: {}", prefix, article.title);
-    let body = format!("{} • {}\n{}", article.date, article.author, article.excerpt);
+    let summary = sanitize_plain_text(&format!("{}: {}", prefix, article.title), 180);
+    let body_line1 = sanitize_plain_text(&format!("{} • {}", article.date, article.author), 140);
+    let body_line2 = sanitize_plain_text(&article.excerpt, 220);
+    let body = format!("{}\n{}", body_line1, body_line2);
 
-    let deadline = Instant::now() + Duration::from_secs(2);
-    let glyph = "󰑚";
+    let env_owned = session_env_pairs();
+    let env_refs: Vec<(&str, &str)> = env_owned
+        .iter()
+        .map(|(k, v)| (k.as_str(), v.as_str()))
+        .collect();
+
+    let glyph = "\u{f045a}";
     let status = run_cmd_bounded(
-        "omarchy-notification-send",
+        "/usr/bin/omarchy-notification-send",
         &[
             "--app-name",
             "OmaNews",
@@ -165,11 +260,12 @@ pub fn send_desktop_notification(article: &Article) {
             glyph,
             "-u",
             "normal",
+            "--",
             &summary,
             &body,
         ],
-        &[],
-        deadline,
+        &env_refs,
+        Instant::now() + Duration::from_secs(2),
         1024,
     );
 
@@ -181,11 +277,12 @@ pub fn send_desktop_notification(article: &Article) {
                 "-i",
                 "dialog-information",
                 "--urgency=normal",
+                "--",
                 &summary,
                 &body,
             ],
-            &[],
-            deadline,
+            &env_refs,
+            Instant::now() + Duration::from_secs(2),
             1024,
         );
     }
@@ -202,20 +299,138 @@ pub fn check_and_notify_latest(articles: &[Article]) {
     }
 }
 
-fn main() {
+fn copy_text_to_clipboard(url: &str) -> bool {
+    let env_owned = session_env_pairs();
+    let candidates: &[(&str, &[&str])] = &[
+        ("/usr/bin/wl-copy", &[]),
+        ("/usr/bin/xclip", &["-selection", "clipboard"]),
+    ];
+
+    for (bin, args) in candidates {
+        let mut cmd = Command::new(bin);
+        cmd.args(*args)
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin")
+            .env("LC_ALL", "C")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        for (k, v) in &env_owned {
+            cmd.env(k, v);
+        }
+
+        let Ok(mut child) = cmd.spawn() else {
+            continue;
+        };
+        let wrote = match child.stdin.take() {
+            Some(mut stdin) => stdin.write_all(url.as_bytes()).is_ok(),
+            None => false,
+        };
+        let ok = child.wait().map(|s| s.success()).unwrap_or(false);
+        if wrote && ok {
+            return true;
+        }
+    }
+
+    false
+}
+
+fn open_external_url(url: &str) -> bool {
+    Command::new("/usr/bin/xdg-open")
+        .args(["--", url])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .is_ok()
+}
+
+fn run() -> ExitCode {
     let args: Vec<String> = env::args().collect();
+
+    // Handle URL actions immediately without unnecessary network fetches.
+    if let Some(idx) = args.iter().position(|a| a == "--read") {
+        let Some(target_url) = args.get(idx + 1) else {
+            eprintln!("Usage: omacomnews-engine --read <https://url>");
+            return ExitCode::FAILURE;
+        };
+        if !is_safe_https_url(target_url) {
+            eprintln!("Security Warning: Rejected invalid or non-HTTPS URL");
+            return ExitCode::FAILURE;
+        }
+        return if open_external_url(target_url) {
+            ExitCode::SUCCESS
+        } else {
+            eprintln!("Failed to launch /usr/bin/xdg-open");
+            ExitCode::FAILURE
+        };
+    }
+
+    if let Some(idx) = args.iter().position(|a| a == "--copy-url") {
+        let Some(url) = args.get(idx + 1) else {
+            eprintln!("Usage: omacomnews-engine --copy-url <https://url>");
+            return ExitCode::FAILURE;
+        };
+        if !is_safe_https_url(url) {
+            eprintln!("Security Warning: Rejected invalid or non-HTTPS URL");
+            return ExitCode::FAILURE;
+        }
+        return if copy_text_to_clipboard(url) {
+            println!("Dispatched URL to clipboard: {}", url);
+            ExitCode::SUCCESS
+        } else {
+            eprintln!("Failed to copy URL to clipboard (requires wl-copy or xclip)");
+            ExitCode::FAILURE
+        };
+    }
+
+    // Single article mark read: --mark-read-single <id> or --mark-read <id>
+    if let Some(idx) = args.iter().position(|a| a == "--mark-read-single") {
+        if let Some(target_id) = args.get(idx + 1) {
+            if is_valid_article_id(target_id) {
+                let mut state = load_state();
+                if !state.read_ids.contains(target_id) {
+                    state.read_ids.push(target_id.clone());
+                    let _ = save_state(&state);
+                }
+                println!("Article {} marked as read.", target_id);
+                return ExitCode::SUCCESS;
+            }
+        }
+        eprintln!("Invalid or missing article ID");
+        return ExitCode::FAILURE;
+    }
+
+    if let Some(idx) = args.iter().position(|a| a == "--mark-read") {
+        if let Some(target_id) = args.get(idx + 1) {
+            if !target_id.starts_with("--") {
+                if !is_valid_article_id(target_id) {
+                    eprintln!("Invalid article ID");
+                    return ExitCode::FAILURE;
+                }
+                let mut state = load_state();
+                if !state.read_ids.contains(target_id) {
+                    state.read_ids.push(target_id.clone());
+                    let _ = save_state(&state);
+                }
+                println!("Article {} marked as read.", target_id);
+                return ExitCode::SUCCESS;
+            }
+        }
+    }
+
     let (articles, installed_version, latest_release, is_system_updated) = get_all_articles();
 
     if args.iter().any(|a| a == "--check-notify") {
         check_and_notify_latest(&articles);
         println!("Notification check complete.");
-        return;
+        return ExitCode::SUCCESS;
     }
 
-    if args.iter().any(|a| a == "--notify") {
-        let target = if let Some(idx) = args.iter().position(|a| a == "--notify") {
-            if idx + 1 < args.len() {
-                articles.iter().find(|a| a.id == args[idx + 1])
+    if let Some(idx) = args.iter().position(|a| a == "--notify") {
+        let target = if let Some(id) = args.get(idx + 1) {
+            if !id.starts_with("--") {
+                articles.iter().find(|a| &a.id == id)
             } else {
                 articles.first()
             }
@@ -230,89 +445,7 @@ fn main() {
             let _ = save_state(&state);
             println!("Notification dispatched for: {}", art.title);
         }
-        return;
-    }
-
-    if args.iter().any(|a| a == "--read") {
-        if let Some(idx) = args.iter().position(|a| a == "--read") {
-            if idx + 1 < args.len() {
-                let target_url = &args[idx + 1];
-                if target_url.starts_with("https://") || target_url.starts_with("http://") {
-                    let _ = std::process::Command::new("/usr/bin/xdg-open")
-                        .arg(target_url)
-                        .spawn();
-                } else {
-                    eprintln!("Security Warning: Rejected invalid URL scheme");
-                }
-            }
-        }
-        return;
-    }
-
-    if args.iter().any(|a| a == "--copy-url") {
-        if let Some(idx) = args.iter().position(|a| a == "--copy-url") {
-            if idx + 1 < args.len() {
-                let url = &args[idx + 1];
-                if url.starts_with("https://") || url.starts_with("http://") {
-                    let mut copied = false;
-                    if let Ok(mut child) = std::process::Command::new("wl-copy")
-                        .stdin(std::process::Stdio::piped())
-                        .spawn()
-                    {
-                        use std::io::Write;
-                        if let Some(mut stdin) = child.stdin.take() {
-                            let _ = stdin.write_all(url.as_bytes());
-                        }
-                        let _ = child.wait();
-                        copied = true;
-                    }
-                    if !copied {
-                        if let Ok(mut child) = std::process::Command::new("xclip")
-                            .args(["-selection", "clipboard"])
-                            .stdin(std::process::Stdio::piped())
-                            .spawn()
-                        {
-                            use std::io::Write;
-                            if let Some(mut stdin) = child.stdin.take() {
-                                let _ = stdin.write_all(url.as_bytes());
-                            }
-                            let _ = child.wait();
-                        }
-                    }
-                    println!("Dispatched URL to clipboard: {}", url);
-                } else {
-                    eprintln!("Security Warning: Rejected invalid URL scheme");
-                }
-            }
-        }
-        return;
-    }
-
-    // Single article mark read: --mark-read-single <id> or --mark-read <id> (when id is not an option flag)
-    if let Some(idx) = args.iter().position(|a| a == "--mark-read-single") {
-        if idx + 1 < args.len() && !args[idx + 1].starts_with("--") {
-            let target_id = &args[idx + 1];
-            let mut state = load_state();
-            if !state.read_ids.contains(target_id) {
-                state.read_ids.push(target_id.clone());
-                let _ = save_state(&state);
-            }
-            println!("Article {} marked as read.", target_id);
-            return;
-        }
-    }
-
-    if let Some(idx) = args.iter().position(|a| a == "--mark-read") {
-        if idx + 1 < args.len() && !args[idx + 1].starts_with("--") {
-            let target_id = &args[idx + 1];
-            let mut state = load_state();
-            if !state.read_ids.contains(target_id) {
-                state.read_ids.push(target_id.clone());
-                let _ = save_state(&state);
-            }
-            println!("Article {} marked as read.", target_id);
-            return;
-        }
+        return ExitCode::SUCCESS;
     }
 
     // Mark all read: --mark-all-read or bare --mark-read
@@ -325,13 +458,19 @@ fn main() {
         }
         let _ = save_state(&state);
         println!("All articles and updates marked as read.");
-        return;
+        return ExitCode::SUCCESS;
     }
 
     let unread = articles.iter().filter(|a| !a.is_read).count();
     let total = articles.len();
-    let latest_title = articles.first().map(|a| a.title.clone()).unwrap_or_default();
-    let latest_date = articles.first().map(|a| a.date.clone()).unwrap_or_default();
+    let latest_title = articles
+        .first()
+        .map(|a| a.title.clone())
+        .unwrap_or_default();
+    let latest_date = articles
+        .first()
+        .map(|a| a.date.clone())
+        .unwrap_or_default();
 
     if args.iter().any(|a| a == "--status") {
         let text = if unread > 0 {
@@ -340,18 +479,32 @@ fn main() {
             format!("OMANEWS: {}", latest_release)
         };
 
+        let ver_display = if installed_version.is_empty() {
+            "unknown"
+        } else {
+            &installed_version
+        };
         let tooltip = format!(
             "OmaNews Hub\nOmarchy Version: {}\nLatest Release: {}\nLatest Dispatch: {}\nDate: {}\nUnread: {}\nEngine: Native Rust",
-            installed_version, latest_release, latest_title, latest_date, unread
+            ver_display, latest_release, latest_title, latest_date, unread
         );
 
         let out = StatusOutput {
             text,
             tooltip,
-            class: if unread > 0 { "active".to_string() } else { "normal".to_string() },
+            class: if unread > 0 {
+                "active".to_string()
+            } else {
+                "normal".to_string()
+            },
         };
-        println!("{}", serde_json::to_string(&out).unwrap());
-        return;
+        return match serde_json::to_string(&out) {
+            Ok(json) => {
+                println!("{}", json);
+                ExitCode::SUCCESS
+            }
+            Err(_) => ExitCode::FAILURE,
+        };
     }
 
     if args.iter().any(|a| a == "--json") {
@@ -366,27 +519,96 @@ fn main() {
             latest_date,
             articles,
         };
-        println!("{}", serde_json::to_string(&state).unwrap());
-        return;
+        return match serde_json::to_string(&state) {
+            Ok(json) => {
+                println!("{}", json);
+                ExitCode::SUCCESS
+            }
+            Err(_) => ExitCode::FAILURE,
+        };
     }
 
     // Default console output
+    let ver_display = if installed_version.is_empty() {
+        "unknown"
+    } else {
+        &installed_version
+    };
     println!("==========================================================================================");
     println!("                                   OMANEWS DESKTOP HUB                                   ");
     println!("==========================================================================================");
-    println!("Omarchy Installed: {} | Latest Distro Release: {} (Up to date: {})", installed_version, latest_release, is_system_updated);
+    println!(
+        "Omarchy Installed: {} | Latest Distro Release: {} (Up to date: {})",
+        ver_display, latest_release, is_system_updated
+    );
     println!("Total Dispatches & Releases: {} | Unread: {}", total, unread);
     println!("------------------------------------------------------------------------------------------");
     println!("{:<12} {:<12} {:<54} {:<8}", "DATE", "CATEGORY", "TITLE", "STATUS");
     println!("------------------------------------------------------------------------------------------");
     for a in &articles {
         let mark = if a.is_read { "READ" } else { "NEW" };
-        let short_title = if a.title.len() > 52 {
-            format!("{}...", &a.title[..49])
-        } else {
-            a.title.clone()
-        };
-        println!("{:<12} [{:<10}] {:<54} [{}]", a.date, a.category, short_title, mark);
+        let short_title = truncate_chars(&a.title, 52);
+        println!(
+            "{:<12} [{:<10}] {:<54} [{}]",
+            a.date, a.category, short_title, mark
+        );
     }
     println!("==========================================================================================");
+    ExitCode::SUCCESS
+}
+
+fn main() -> ExitCode {
+    run()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_version_comparison() {
+        assert!(is_version_up_to_date("4.0.3-1", "v4.0.3"));
+        assert!(is_version_up_to_date("4.1.0-1", "v4.0.3"));
+        assert!(is_version_up_to_date("4.10.0-1", "v4.2.0"));
+        assert!(!is_version_up_to_date("4.0.2-1", "v4.0.3"));
+        assert!(!is_version_up_to_date("4.2.0-1", "v4.10.0"));
+        assert!(is_version_up_to_date("4.6", "v4.6.0"));
+        assert!(!is_version_up_to_date("invalid", "v4.0.3"));
+        assert!(!is_version_up_to_date("4.0.3", "v"));
+    }
+
+    #[test]
+    fn test_article_id_validation() {
+        assert!(is_valid_article_id("release-v4.0.3"));
+        assert!(!is_valid_article_id(""));
+        assert!(!is_valid_article_id("--help"));
+        assert!(!is_valid_article_id("bad\nid"));
+    }
+
+    #[test]
+    fn test_news_state_json_roundtrip() {
+        let orig = NewsState {
+            status: "OK".to_string(),
+            total: 1,
+            unread: 1,
+            installed_version: "4.6.0-1".to_string(),
+            latest_release: "v4.6.0".to_string(),
+            is_system_updated: true,
+            latest_title: "Omarchy 4.6".to_string(),
+            latest_date: "2026-12-29".to_string(),
+            articles: vec![Article {
+                id: "release-v4.6.0".to_string(),
+                title: "Omarchy 4.6".to_string(),
+                date: "2026-12-29".to_string(),
+                author: "omacom".to_string(),
+                excerpt: "Safe excerpt".to_string(),
+                url: "https://github.com/omacom/omarchy/releases/tag/v4.6.0".to_string(),
+                category: "Release".to_string(),
+                is_read: false,
+            }],
+        };
+        let encoded = serde_json::to_string(&orig).unwrap();
+        let decoded: NewsState = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(orig, decoded);
+    }
 }

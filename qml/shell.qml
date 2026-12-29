@@ -27,6 +27,16 @@ ShellRoot {
             return win.visible;
         }
 
+        function open(): bool {
+            win.visible = true;
+            return true;
+        }
+
+        function close(): bool {
+            win.visible = false;
+            return false;
+        }
+
         function show(): bool {
             win.visible = true;
             return true;

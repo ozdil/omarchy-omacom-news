@@ -1,0 +1,33 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Validate manifest and version sync
+        run: |
+          jq -e '.schemaVersion == 1 and .id == "ozdil.omacom-news" and .license == "MIT" and .activation == "on-demand"' manifest.json >/dev/null
+          MANIFEST_VER="$(jq -r '.version' manifest.json)"
+          CARGO_VER="$(awk -F'"' '/^version = / { print $2; exit }' Cargo.toml)"
+          test "${MANIFEST_VER}" = "${CARGO_VER}"
+          PKG_VER="$(awk -F'=' '/^pkgver=/ { print $2; exit }' PKGBUILD)"
+          test "${MANIFEST_VER}" = "${PKG_VER}"
+
+      - name: Run Clippy
+        run: cargo clippy --all-targets -- -D warnings
+
+      - name: Run unit tests
+        run: cargo test --locked
+
+      - name: Run ShellCheck
+        run: shellcheck omacomnews-dashboard omacomnews-status
