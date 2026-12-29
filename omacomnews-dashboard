@@ -16,7 +16,7 @@ if [ "${OMANEWS_SECURE_ENV:-0}" != "1" ]; then
     fi
     HOME_VAL="${HOME:-}"
     exec /usr/bin/env -i \
-        PATH="/usr/bin:/bin${HOME_VAL:+:${HOME_VAL}/.local/bin:${HOME_VAL}/.cargo/bin}" \
+        PATH="/usr/bin:/bin${HOME_VAL:+:${HOME_VAL}/.local/bin}" \
         HOME="${HOME_VAL}" \
         USER="${USER:-$(/usr/bin/id -un 2>/dev/null || echo "user")}" \
         OMARCHY_PATH="${OMARCHY_PATH:-}" \
@@ -38,10 +38,10 @@ if [ "${OMANEWS_SECURE_ENV:-0}" != "1" ]; then
         /bin/bash -p -- "$0" "$@"
 fi
 
-# Reject unexpected build and loader controls
-for var in LD_PRELOAD LD_LIBRARY_PATH RUSTC_WRAPPER CARGO_BUILD_RUSTC_WRAPPER RUSTFLAGS CARGO_ENCODED_RUSTFLAGS CARGO_HOME BASH_ENV ENV; do
+# Reject unexpected loader and shell injection controls
+for var in LD_PRELOAD LD_LIBRARY_PATH BASH_ENV ENV; do
     if [ -n "${!var+x}" ]; then
-        echo "Security Error: Prohibited build/loader control variable detected: ${var}" >&2
+        echo "Security Error: Prohibited loader/shell control variable detected: ${var}" >&2
         exit 1
     fi
 done
@@ -98,11 +98,14 @@ elif [[ "${MODE}" == "standalone" ]]; then
     exit 1
 fi
 
-BIN="${DIR}/omacomnews-engine"
-if [[ -x "${BIN}" ]]; then
-    exec "${BIN}" "$@"
+if [[ -x "${DIR}/scripts/install-engine.sh" ]]; then
+    if [[ -x /usr/bin/timeout ]]; then
+        /usr/bin/timeout --kill-after=5 180 /bin/sh "${DIR}/scripts/install-engine.sh" --ensure
+    else
+        /bin/sh "${DIR}/scripts/install-engine.sh" --ensure
+    fi
+    BIN="${DIR}/bin/omacomnews-engine"
 else
-    echo "Building omacomnews-engine from source..." >&2
-    (cd -- "${DIR}" && cargo build --release --locked && /usr/bin/install -m 755 -- "${DIR}/target/release/omacomnews-engine" "${BIN}")
-    exec "${BIN}" "$@"
+    BIN="${DIR}/omacomnews-engine"
 fi
+exec "${BIN}" "$@"

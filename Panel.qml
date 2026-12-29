@@ -46,6 +46,10 @@ Panel {
   property bool hasLoaded: false
   property string loadError: ""
   property string lastActionArg: ""
+  property bool engineReady: false
+  property bool setupRunning: false
+  property bool missingBinary: false
+  property string setupError: ""
 
   // "ALL", "NEWS", "RELEASE", "FOUNDATION", "DISTRO", "ECOSYSTEM"
   property string currentCategory: "ALL"
@@ -67,7 +71,7 @@ Panel {
   readonly property string manifestFallbackPath: root.configBaseDir ? (root.configBaseDir + "/omarchy/plugins/ozdil.omacom-news/manifest.json") : ""
 
   property string pluginName: "OmaNews"
-  property string pluginVersion: "1.5.0"
+  property string pluginVersion: "1.5.1"
   property string pluginDescription: "Official Omarchy news dispatches, distro releases, category filters, and in-app ReaderModal."
   property string pluginAuthor: "Ozan Özdil (ozdil)"
   property string pluginLicense: "MIT"
@@ -210,7 +214,7 @@ Panel {
     root.activeArticle = art
     root.showReaderModal = true
     if (readerBodyFlick) readerBodyFlick.contentY = 0
-    if (art.id && !art.is_read) {
+    if (root.engineReady && art.id && !art.is_read) {
       root.markArticleReadLocally(art.id)
       root.sendCmd("--mark-read-single", art.id)
     }
@@ -232,7 +236,7 @@ Panel {
     var idx = Math.max(0, Math.min(root.selectedIndex, root.displayedArticles.length - 1))
     var art = root.displayedArticles[idx]
     if (art && art.url && root.safeOpenUrl(art.url)) {
-      if (art.id && !art.is_read) {
+      if (root.engineReady && art.id && !art.is_read) {
         root.markArticleReadLocally(art.id)
         root.sendCmd("--mark-read-single", art.id)
       }
@@ -259,11 +263,38 @@ Panel {
     }
   }
 
-  function resolveEnginePath() {
-    return decodeURIComponent(Qt.resolvedUrl("omacomnews-engine").toString().replace(/^file:\/\//, ""))
+  readonly property string engineHelper: decodeURIComponent(Qt.resolvedUrl("bin/omacomnews-engine").toString().replace(/^file:\/\//, ""))
+  readonly property string engineInstaller: decodeURIComponent(Qt.resolvedUrl("scripts/install-engine.sh").toString().replace(/^file:\/\//, ""))
+
+  function ensureEngine() {
+    if (setupProc.running) return
+    root.setupRunning = true
+    root.isLoading = true
+    root.setupError = ""
+    root.loadError = ""
+    setupProc.running = true
+  }
+
+  function retrySetup() {
+    if (setupProc.running) return
+    root.missingBinary = false
+    root.ensureEngine()
+  }
+
+  function handleMissingEngine(message) {
+    root.engineReady = false
+    root.missingBinary = true
+    root.isLoading = false
+    root.hasLoaded = true
+    root.setupError = message || "omacomnews-engine is missing. Click Retry to reinstall."
+    root.loadError = root.setupError
   }
 
   function refreshFeed() {
+    if (!root.engineReady) {
+      if (!root.setupRunning) root.retrySetup()
+      return
+    }
     if (engineProc.running) return
     root.isLoading = true
     root.loadError = ""
@@ -271,13 +302,16 @@ Panel {
   }
 
   function sendCmd(arg, param) {
+    if (!root.engineReady) {
+      root.triggerToast(root.setupRunning ? "Installing engine..." : "Engine is not ready. Click Retry.")
+      return false
+    }
     if (actionProc.running) return false
-    var eng = root.resolveEnginePath()
     root.lastActionArg = arg
     if (param !== undefined && param !== null && String(param) !== "") {
-      actionProc.command = [eng, arg, String(param)]
+      actionProc.command = ["/bin/sh", "-c", 'exec "$@"', "sh", root.engineHelper, arg, String(param)]
     } else {
-      actionProc.command = [eng, arg]
+      actionProc.command = ["/bin/sh", "-c", 'exec "$@"', "sh", root.engineHelper, arg]
     }
     actionProc.running = true
     return true
@@ -287,7 +321,7 @@ Panel {
     if (root.opened) {
       root.selectedIndex = 0
       root.cursorActive = false
-      root.refreshFeed()
+      if (root.engineReady) root.refreshFeed()
       Qt.callLater(function() { keyCatcher.forceActiveFocus() })
     }
   }
@@ -301,8 +335,50 @@ Panel {
   }
 
   Process {
+    id: setupProc
+    command: ["/usr/bin/timeout", "--kill-after=5", "180", "/bin/sh", root.engineInstaller, "--ensure"]
+    property string stderrBuf: ""
+    onStarted: {
+      stderrBuf = ""
+      root.setupRunning = true
+      root.isLoading = true
+    }
+    stderr: StdioCollector {
+      waitForEnd: true
+      onStreamFinished: {
+        setupProc.stderrBuf = String(text || "").slice(0, 1024).trim()
+      }
+    }
+    onExited: function(exitCode) {
+      root.setupRunning = false
+      if (exitCode === 0) {
+        root.engineReady = true
+        root.missingBinary = false
+        root.setupError = ""
+        root.loadError = ""
+        root.refreshFeed()
+        return
+      }
+      var msg = ""
+      if (exitCode === 124 || exitCode === 137) {
+        msg = "Engine installation timed out. Check your connection and click Retry."
+      } else if (setupProc.stderrBuf !== "") {
+        msg = setupProc.stderrBuf
+      } else {
+        msg = "Engine installation failed (" + exitCode + "). Click Retry to try again."
+      }
+      root.engineReady = false
+      root.missingBinary = true
+      root.isLoading = false
+      root.hasLoaded = true
+      root.setupError = msg
+      root.loadError = msg
+    }
+  }
+
+  Process {
     id: engineProc
-    command: [root.resolveEnginePath(), "--json"]
+    command: ["/bin/sh", "-c", 'exec "$@"', "sh", root.engineHelper, "--json"]
     property string stdoutBuf: ""
     property string stderrBuf: ""
     onStarted: {
@@ -324,6 +400,10 @@ Panel {
     }
     onExited: function(exitCode) {
       root.isLoading = false
+      if (exitCode === 127) {
+        root.handleMissingEngine(engineProc.stderrBuf !== "" ? (engineProc.stderrBuf + " Click Retry to reinstall.") : "omacomnews-engine is missing. Click Retry to reinstall.")
+        return
+      }
       if (exitCode !== 0) {
         root.loadError = engineProc.stderrBuf !== "" ? engineProc.stderrBuf : "Unable to load news feed engine."
         root.hasLoaded = true
@@ -356,6 +436,11 @@ Panel {
     onExited: function(exitCode) {
       var arg = root.lastActionArg
       root.lastActionArg = ""
+      if (exitCode === 127) {
+        root.handleMissingEngine("omacomnews-engine is missing. Click Retry to reinstall.")
+        root.triggerToast("Engine is missing. Click Retry.")
+        return
+      }
       if (exitCode !== 0) {
         root.triggerToast("Action failed (" + exitCode + ")")
         return
@@ -389,7 +474,7 @@ Panel {
 
   Timer {
     interval: 30000
-    running: true
+    running: root.engineReady
     repeat: true
     triggeredOnStart: false
     onTriggered: root.refreshFeed()
@@ -403,9 +488,10 @@ Panel {
   }
 
   Component.onCompleted: {
-    root.refreshFeed()
+    root.ensureEngine()
   }
   Component.onDestruction: {
+    if (setupProc.running) setupProc.running = false
     if (engineProc.running) engineProc.running = false
     if (actionProc.running) actionProc.running = false
   }
@@ -669,24 +755,44 @@ Panel {
           Rectangle {
             visible: root.loadError !== ""
             width: parent.width
-            implicitHeight: errText.implicitHeight + Style.space(16)
+            implicitHeight: errBannerRow.implicitHeight + Style.space(16)
             radius: Style.cornerRadius
             color: Util.alpha(root.urgent, 0.12)
             border.color: root.urgent
             border.width: 1
 
-            Text {
-              id: errText
+            RowLayout {
+              id: errBannerRow
               anchors.left: parent.left
               anchors.right: parent.right
               anchors.verticalCenter: parent.verticalCenter
-              anchors.margins: Style.space(10)
-              textFormat: Text.PlainText
-              text: root.loadError
-              color: root.urgent
-              font.family: root.fontFamily
-              font.pixelSize: Style.font.caption
-              wrapMode: Text.WordWrap
+              anchors.leftMargin: Style.space(10)
+              anchors.rightMargin: Style.space(10)
+              spacing: Style.space(8)
+
+              Text {
+                id: errText
+                Layout.fillWidth: true
+                Layout.minimumWidth: 0
+                textFormat: Text.PlainText
+                text: root.loadError
+                color: root.urgent
+                font.family: root.fontFamily
+                font.pixelSize: Style.font.caption
+                wrapMode: Text.WordWrap
+              }
+
+              Button {
+                visible: !root.engineReady
+                enabled: !root.setupRunning
+                text: root.setupRunning ? "Installing..." : "Retry"
+                bordered: true
+                foreground: root.foreground
+                accent: root.urgent
+                fontFamily: root.fontFamily
+                fontSize: Style.font.caption
+                onClicked: root.retrySetup()
+              }
             }
           }
 
@@ -702,7 +808,7 @@ Panel {
             Text {
               anchors.centerIn: parent
               textFormat: Text.PlainText
-              text: "Loading Omarchy dispatches & releases..."
+              text: root.setupRunning ? "Installing verified omacomnews-engine..." : "Loading Omarchy dispatches & releases..."
               color: root.textSecondary
               font.family: root.fontFamily
               font.pixelSize: Style.font.caption
@@ -765,7 +871,7 @@ Panel {
                     root.selectedIndex = index
                     root.cursorActive = true
                     if (mouse.modifiers & Qt.ShiftModifier) {
-                      if (artData.url && root.safeOpenUrl(artData.url) && artData.id && !artData.is_read) {
+                      if (artData.url && root.safeOpenUrl(artData.url) && root.engineReady && artData.id && !artData.is_read) {
                         root.markArticleReadLocally(artData.id)
                         root.sendCmd("--mark-read-single", artData.id)
                       }
@@ -900,6 +1006,7 @@ Panel {
             Button {
               Layout.fillWidth: true
               text: "Mark All Read"
+              enabled: root.engineReady && !root.setupRunning
               bordered: true
               foreground: root.foreground
               accent: root.accent
@@ -910,7 +1017,8 @@ Panel {
 
             Button {
               Layout.fillWidth: true
-              text: root.isLoading ? "Refreshing..." : "Refresh"
+              text: root.setupRunning ? "Installing..." : (root.isLoading ? "Refreshing..." : (!root.engineReady ? "Retry" : "Refresh"))
+              enabled: !root.setupRunning
               bordered: true
               foreground: root.foreground
               accent: root.accent

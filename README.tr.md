@@ -8,7 +8,7 @@ Omarchy Linux için resmi haber bültenleri, dağıtım sürüm duyuruları ve m
 
 Geliştirici: Ozan Özdil (ozdil)  
 Lisans: MIT  
-Sürüm: 1.5.0  
+Sürüm: 1.5.1  
 Eklenti Kimliği: `ozdil.omacom-news`
 
 ---
@@ -18,6 +18,7 @@ Eklenti Kimliği: `ozdil.omacom-news`
 - Çoklu Akış Toplayıcı: Resmi Omarchy Haberleri (`omarchy.org/news/rss.xml`), GitHub dağıtım sürümleri (`omacom/omarchy/releases.atom`) ve yerel işletim sistemi paket sürüm kontrollerini (`pacman -Q omarchy`) birleştirir.
 - Kategori Sınıflandırması: Sürüm (Release), Vakıf (Foundation), Dağıtım (Distro), Topluluk (Community) ve Ekosistem bültenleri için otomatik etiketleme.
 - Yerel Rust Motoru: İzole süreç grupları, bellek sınırları, sıkı HTTPS URL doğrulaması ve güvenli RSS/Atom/HTML temizleme uygulayan yerel arka uç.
+- Otomatik Doğrulanmış Motor Kurulumu: İlk kullanımda resmi statik Linux `omacomnews-engine` ikilisini (`x86_64` veya `aarch64`) indirir, hem arşiv hem yürütülebilir dosya için sabit SHA-256 özetlerini doğrular ve yönetici yetkisi gerektirmeden kullanıcı dizinine kurulur.
 - Masaüstü Bildirimleri: Yeni bültenler veya dağıtım sürümleri yayımlandığında yerel masaüstü uyarıları (`omarchy-notification-send` ve `notify-send` yedeği).
 - Wayland ve X11 Pano Entegrasyonu: Makale kartındaki kopyalama düğmesi veya `c` / `C` kısayolu ile doğrulanmış `https://` bağlantılarını panoya (`wl-copy` / `xclip`) kopyalama.
 - Yerel Quickshell Arayüzü: Omarchy 4.6 / Qt 6.12 uyumlu üst/yan çubuk eklentisi (`Panel.qml`), bağımsız pencere (`qml/shell.qml`, `--standalone`), kategori sekmeleri ve uygulama içi okuma penceresi (`ReaderModal`).
@@ -27,25 +28,48 @@ Eklenti Kimliği: `ozdil.omacom-news`
 
 ## Gereksinimler
 
-- `cargo` ve `rustc` (Rust derleme zinciri)
-- `curl` (HTTPS akış indirme için)
+- `curl` (HTTPS akış indirme ve ilk kullanım motor kurulumu için)
+- `tar`, `gzip`, `sha256sum` (arşiv doğrulama ve açma için standart sistem araçları)
 - `libnotify` (`notify-send` üzerinden masaüstü bildirimleri için)
 - `pacman` (yerel paket sürüm kontrolü için)
 - `wl-clipboard` (`wl-copy`) veya `xclip` (isteğe bağlı, pano kopyalama için)
 
+Son kullanıcılar için Rust derleme zinciri gerekmez.
+
 ---
 
-## Kurulum ve Derleme
+## Kurulum
+
+Eklentiyi tek komutla ekleyin ve etkinleştirin:
 
 ```bash
-# Eklenti dizinine gidin
-cd ~/.config/omarchy/plugins/ozdil.omacom-news
+omarchy plugin add https://github.com/ozdil/omarchy-omacom-news.git --enable
+```
 
-# Motoru kilitli bağımlılıklarla derleyin
-cargo build --release --locked
+İsterseniz `~/.config/omarchy/shell.json` dosyasında `bar.layout.right` bölümüne `ozdil.omacom-news` kaydını ekleyip kabuğu yeniden başlatabilirsiniz:
 
-# İkiliyi eklenti dizinine kurun
-install -m 755 target/release/omacomnews-engine ./omacomnews-engine
+```bash
+omarchy-restart-shell
+```
+
+### İlk Kullanımda Otomatik Motor Kurulumu
+
+Derlenmiş ikili dosyalar bu Git deposuna eklenmez. İlk açılışta `scripts/install-engine.sh` (180 saniye zaman aşımı ile) otomatik çalışır:
+
+1. Linux mimarisini algılar (`x86_64` veya `aarch64`).
+2. `v1.5.1` sürümünü destekleyen değişmez `engine-v1.5.1` sürümünden statik `musl` arşivini yalnızca HTTPS üzerinden indirir (GitHub Actions SLSA üretim kanıtı ile doğrulanabilir).
+3. Arşivi açmadan önce sabit SHA-256 özetini (`TAR_SHA`), kurulumdan önce ise çıkarılan `omacomnews-engine` dosyasının özetini (`BIN_SHA`) `sha256sum -c -` ile kontrol eder.
+4. Yönetici yetkisi gerektirmeden `${XDG_DATA_HOME:-$HOME/.local/share}/omarchy-omacom-news/omacomnews-engine` kullanıcı dizinine atomik olarak kurulur.
+
+İlk indirme başarısız olursa (örneğin çevrimdışıyken) otomatik sorgulama durdurulur ve arayüzde **Retry** düğmesi gösterilir.
+
+### Kaldırma Sonrası Temizlik
+
+Eklentiyi kaldırdığınızda indirilen motor ve önbellek dizinleri silinmez. Tam temizlik için:
+
+```bash
+rm -rf "${XDG_DATA_HOME:-$HOME/.local/share}/omarchy-omacom-news"
+rm -rf "${XDG_DATA_HOME:-$HOME/.local/share}/omarchy/omacom-news"
 ```
 
 ---
@@ -59,24 +83,35 @@ install -m 755 target/release/omacomnews-engine ./omacomnews-engine
 # Doğrudan bağımsız Quickshell penceresini aç
 ./omacomnews-dashboard --standalone
 
-# Durum JSON çıktısı
+# Durum JSON çıktısı (gerekirse doğrulanmış motoru kurar)
 ./omacomnews-status
 
-# Makine okunabilir JSON çıktı
-./omacomnews-engine --json
+# Ek motor bayrağı ile çalıştır
+./omacomnews-status --json
+
+# Doğrudan ince yönlendiriciyi çağır (indirme yapmaz; eksikse 127 döner)
+./bin/omacomnews-engine --json
 
 # Tüm bültenleri okundu işaretle
-./omacomnews-engine --mark-all-read
+./bin/omacomnews-engine --mark-all-read
+
+# Kurulu ikilinin SHA-256 özetini çevrimdışı doğrula
+./scripts/install-engine.sh --check
 ```
 
 ---
 
-## Doğrulama ve Testler
+## Development
+
+Geliştirici ve CI doğrulama komutları (Rust derleme zinciri ve `shellcheck` gerektirir):
 
 ```bash
 cargo clippy --all-targets -- -D warnings
 cargo test --locked
 shellcheck omacomnews-dashboard omacomnews-status
+shellcheck -s sh bin/omacomnews-engine scripts/install-engine.sh
+shellcheck tests/test-installer.sh
+bash tests/test-installer.sh
 omarchy plugin validate .
 ```
 

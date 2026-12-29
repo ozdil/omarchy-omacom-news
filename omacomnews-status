@@ -7,8 +7,19 @@ if command -v realpath >/dev/null 2>&1; then
 fi
 DIR="$(cd -- "$(dirname -- "${SCRIPT_PATH}")" && pwd)"
 
-if [[ ! -x "${DIR}/omacomnews-engine" ]]; then
-  (cd -- "${DIR}" && cargo build --release --locked && install -m 755 -- target/release/omacomnews-engine "${DIR}/omacomnews-engine")
+if [[ -x "${DIR}/scripts/install-engine.sh" ]]; then
+  if [[ -x /usr/bin/timeout ]]; then
+    /usr/bin/timeout --kill-after=5 180 /bin/sh "${DIR}/scripts/install-engine.sh" --ensure
+  else
+    /bin/sh "${DIR}/scripts/install-engine.sh" --ensure
+  fi
+  BIN="${DIR}/bin/omacomnews-engine"
+else
+  BIN="${DIR}/omacomnews-engine"
 fi
 
-exec "${DIR}/omacomnews-engine" --status "$@"
+if [[ $# -eq 0 ]]; then
+  exec "${BIN}" --status
+else
+  exec "${BIN}" "$@"
+fi

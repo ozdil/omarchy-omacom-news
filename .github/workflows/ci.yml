@@ -30,4 +30,10 @@ jobs:
         run: cargo test --locked
 
       - name: Run ShellCheck
-        run: shellcheck omacomnews-dashboard omacomnews-status
+        run: |
+          shellcheck omacomnews-dashboard omacomnews-status
+          shellcheck -s sh bin/omacomnews-engine scripts/install-engine.sh
+          shellcheck tests/test-installer.sh
+
+      - name: Run installer tests
+        run: bash tests/test-installer.sh

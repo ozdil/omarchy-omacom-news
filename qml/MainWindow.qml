@@ -18,6 +18,10 @@ Item {
     property bool hasLoaded: false
     property string loadError: ""
     property string lastActionArg: ""
+    property bool engineReady: false
+    property bool setupRunning: false
+    property bool missingBinary: false
+    property string setupError: ""
     property string currentCategory: "ALL" // "ALL", "NEWS", "RELEASE", "FOUNDATION", "DISTRO", "ECOSYSTEM"
     property string searchQuery: ""
     property var activeArticle: null
@@ -25,11 +29,12 @@ Item {
     property string toastMessage: ""
     property bool showToast: false
 
-    readonly property string enginePath: {
+    readonly property string pluginRoot: {
         var base = decodeURIComponent(Qt.resolvedUrl(".").toString().replace(/^file:\/\//, ""));
-        var parent = base.replace(/\/qml\/?$/, "");
-        return parent + "/omacomnews-engine";
+        return base.replace(/\/qml\/?$/, "");
     }
+    readonly property string engineHelper: root.pluginRoot + "/bin/omacomnews-engine"
+    readonly property string engineInstaller: root.pluginRoot + "/scripts/install-engine.sh"
 
     readonly property var displayArticles: {
         if (!root.articles || root.articles.length === 0) return [];
@@ -85,7 +90,35 @@ Item {
         toastTimer.restart();
     }
 
+    function ensureEngine() {
+        if (setupProc.running) return;
+        root.setupRunning = true;
+        root.isLoading = true;
+        root.setupError = "";
+        root.loadError = "";
+        setupProc.running = true;
+    }
+
+    function retrySetup() {
+        if (setupProc.running) return;
+        root.missingBinary = false;
+        root.ensureEngine();
+    }
+
+    function handleMissingEngine(message) {
+        root.engineReady = false;
+        root.missingBinary = true;
+        root.isLoading = false;
+        root.hasLoaded = true;
+        root.setupError = message || "omacomnews-engine is missing. Click Retry to reinstall.";
+        root.loadError = root.setupError;
+    }
+
     function refresh() {
+        if (!root.engineReady) {
+            if (!root.setupRunning) root.retrySetup();
+            return;
+        }
         if (engineProc.running) return;
         root.isLoading = true;
         root.loadError = "";
@@ -112,17 +145,25 @@ Item {
     }
 
     function markRead(id) {
+        if (!root.engineReady) {
+            root.triggerToast(root.setupRunning ? "Installing engine..." : "Engine is not ready. Click Retry.");
+            return;
+        }
         if (!id || actionProc.running) return;
         root.markReadLocally(id);
         root.lastActionArg = "--mark-read-single";
-        actionProc.command = [root.enginePath, "--mark-read-single", String(id)];
+        actionProc.command = ["/bin/sh", "-c", 'exec "$@"', "sh", root.engineHelper, "--mark-read-single", String(id)];
         actionProc.running = true;
     }
 
     function markAllRead() {
+        if (!root.engineReady) {
+            root.triggerToast(root.setupRunning ? "Installing engine..." : "Engine is not ready. Click Retry.");
+            return;
+        }
         if (actionProc.running) return;
         root.lastActionArg = "--mark-all-read";
-        actionProc.command = [root.enginePath, "--mark-all-read"];
+        actionProc.command = ["/bin/sh", "-c", 'exec "$@"', "sh", root.engineHelper, "--mark-all-read"];
         actionProc.running = true;
     }
 
@@ -131,9 +172,13 @@ Item {
             root.triggerToast("Invalid or non-HTTPS URL blocked");
             return;
         }
+        if (!root.engineReady) {
+            root.triggerToast(root.setupRunning ? "Installing engine..." : "Engine is not ready. Click Retry.");
+            return;
+        }
         if (actionProc.running) return;
         root.lastActionArg = "--copy-url";
-        actionProc.command = [root.enginePath, "--copy-url", String(url).trim()];
+        actionProc.command = ["/bin/sh", "-c", 'exec "$@"', "sh", root.engineHelper, "--copy-url", String(url).trim()];
         actionProc.running = true;
         root.triggerToast("URL copied to clipboard");
     }
@@ -148,8 +193,50 @@ Item {
     }
 
     Process {
+        id: setupProc
+        command: ["/usr/bin/timeout", "--kill-after=5", "180", "/bin/sh", root.engineInstaller, "--ensure"]
+        property string stderrBuf: ""
+        onStarted: {
+            stderrBuf = "";
+            root.setupRunning = true;
+            root.isLoading = true;
+        }
+        stderr: StdioCollector {
+            waitForEnd: true
+            onStreamFinished: {
+                setupProc.stderrBuf = String(text || "").slice(0, 1024).trim();
+            }
+        }
+        onExited: function(exitCode) {
+            root.setupRunning = false;
+            if (exitCode === 0) {
+                root.engineReady = true;
+                root.missingBinary = false;
+                root.setupError = "";
+                root.loadError = "";
+                root.refresh();
+                return;
+            }
+            var msg = "";
+            if (exitCode === 124 || exitCode === 137) {
+                msg = "Engine installation timed out. Check your connection and click Retry.";
+            } else if (setupProc.stderrBuf !== "") {
+                msg = setupProc.stderrBuf;
+            } else {
+                msg = "Engine installation failed (" + exitCode + "). Click Retry to try again.";
+            }
+            root.engineReady = false;
+            root.missingBinary = true;
+            root.isLoading = false;
+            root.hasLoaded = true;
+            root.setupError = msg;
+            root.loadError = msg;
+        }
+    }
+
+    Process {
         id: engineProc
-        command: [root.enginePath, "--json"]
+        command: ["/bin/sh", "-c", 'exec "$@"', "sh", root.engineHelper, "--json"]
         property string stdoutBuf: ""
         property string stderrBuf: ""
         onStarted: {
@@ -171,6 +258,10 @@ Item {
         }
         onExited: function(exitCode) {
             root.isLoading = false;
+            if (exitCode === 127) {
+                root.handleMissingEngine(engineProc.stderrBuf !== "" ? (engineProc.stderrBuf + " Click Retry to reinstall.") : "omacomnews-engine is missing. Click Retry to reinstall.");
+                return;
+            }
             if (exitCode !== 0) {
                 root.loadError = engineProc.stderrBuf !== "" ? engineProc.stderrBuf : "Unable to load news feed engine.";
                 root.hasLoaded = true;
@@ -198,6 +289,11 @@ Item {
         onExited: function(exitCode) {
             var arg = root.lastActionArg;
             root.lastActionArg = "";
+            if (exitCode === 127) {
+                root.handleMissingEngine("omacomnews-engine is missing. Click Retry to reinstall.");
+                root.triggerToast("Engine is missing. Click Retry.");
+                return;
+            }
             if (exitCode !== 0) {
                 root.triggerToast("Action failed (" + exitCode + ")");
                 return;
@@ -215,7 +311,12 @@ Item {
         onTriggered: root.showToast = false
     }
 
-    Component.onCompleted: refresh()
+    Component.onCompleted: ensureEngine()
+    Component.onDestruction: {
+        if (setupProc.running) setupProc.running = false;
+        if (engineProc.running) engineProc.running = false;
+        if (actionProc.running) actionProc.running = false;
+    }
 
     ColumnLayout {
         anchors.fill: parent
@@ -308,9 +409,10 @@ Item {
                     height: 34
                     implicitWidth: markAllRow.implicitWidth + 20
                     radius: Theme.radiusSm
-                    color: markAllArea.containsMouse ? Theme.bgCardHover : Theme.bgCard
+                    color: markAllArea.enabled && markAllArea.containsMouse ? Theme.bgCardHover : Theme.bgCard
                     border.color: Theme.border
                     border.width: 1
+                    opacity: markAllArea.enabled ? 1.0 : 0.5
 
                     RowLayout {
                         id: markAllRow
@@ -336,6 +438,7 @@ Item {
                     MouseArea {
                         id: markAllArea
                         anchors.fill: parent
+                        enabled: root.engineReady && !root.setupRunning
                         hoverEnabled: true
                         cursorShape: Qt.PointingHandCursor
                         onClicked: root.markAllRead()
@@ -347,9 +450,10 @@ Item {
                     width: 36
                     height: 36
                     radius: Theme.radiusSm
-                    color: refreshArea.containsMouse ? Theme.bgCardHover : Theme.bgCard
+                    color: refreshArea.enabled && refreshArea.containsMouse ? Theme.bgCardHover : Theme.bgCard
                     border.color: Theme.border
                     border.width: 1
+                    opacity: refreshArea.enabled ? 1.0 : 0.5
 
                     Text {
                         textFormat: Text.PlainText
@@ -363,6 +467,7 @@ Item {
                     MouseArea {
                         id: refreshArea
                         anchors.fill: parent
+                        enabled: !root.setupRunning
                         hoverEnabled: true
                         cursorShape: Qt.PointingHandCursor
                         onClicked: root.refresh()
@@ -481,24 +586,63 @@ Item {
         Rectangle {
             visible: root.loadError !== ""
             Layout.fillWidth: true
-            implicitHeight: errBannerText.implicitHeight + 16
+            implicitHeight: errBannerRow.implicitHeight + 16
             radius: Theme.radiusSm
             color: Qt.rgba(Theme.accentDanger.r, Theme.accentDanger.g, Theme.accentDanger.b, 0.14)
             border.color: Theme.accentDanger
             border.width: 1
 
-            Text {
-                id: errBannerText
+            RowLayout {
+                id: errBannerRow
                 anchors.left: parent.left
                 anchors.right: parent.right
                 anchors.verticalCenter: parent.verticalCenter
-                anchors.margins: 10
-                textFormat: Text.PlainText
-                text: root.loadError
-                font.family: Theme.fontFamily
-                font.pixelSize: 12
-                color: Theme.accentDanger
-                wrapMode: Text.WordWrap
+                anchors.leftMargin: 10
+                anchors.rightMargin: 10
+                spacing: 10
+
+                Text {
+                    id: errBannerText
+                    Layout.fillWidth: true
+                    Layout.minimumWidth: 0
+                    textFormat: Text.PlainText
+                    text: root.loadError
+                    font.family: Theme.fontFamily
+                    font.pixelSize: 12
+                    color: Theme.accentDanger
+                    wrapMode: Text.WordWrap
+                }
+
+                Rectangle {
+                    visible: !root.engineReady
+                    height: 28
+                    implicitWidth: retryLabel.implicitWidth + 18
+                    radius: Theme.radiusSm
+                    color: retryArea.enabled && retryArea.containsMouse ? Theme.bgCardHover : Theme.bgCard
+                    border.color: Theme.accentDanger
+                    border.width: 1
+                    opacity: retryArea.enabled ? 1.0 : 0.6
+
+                    Text {
+                        id: retryLabel
+                        anchors.centerIn: parent
+                        textFormat: Text.PlainText
+                        text: root.setupRunning ? "Installing..." : "Retry"
+                        font.family: Theme.fontFamily
+                        font.pixelSize: 11
+                        font.bold: true
+                        color: Theme.textMain
+                    }
+
+                    MouseArea {
+                        id: retryArea
+                        anchors.fill: parent
+                        enabled: !root.setupRunning
+                        hoverEnabled: true
+                        cursorShape: Qt.PointingHandCursor
+                        onClicked: root.retrySetup()
+                    }
+                }
             }
         }
 
@@ -681,7 +825,7 @@ Item {
                     anchors.centerIn: parent
                     visible: root.displayArticles.length === 0
                     text: root.isLoading && !root.hasLoaded
-                        ? "Loading Omarchy dispatches & releases..."
+                        ? (root.setupRunning ? "Installing verified omacomnews-engine..." : "Loading Omarchy dispatches & releases...")
                         : "No articles match the current filter or search criteria."
                     font.family: Theme.fontFamily
                     font.pixelSize: 13

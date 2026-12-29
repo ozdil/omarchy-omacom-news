@@ -2,6 +2,22 @@
 
 All notable changes to this project will be documented in this file.
 
+## [1.5.1] - 2026-12-29
+
+### Added
+- **One-click SHA-256-verified engine installer (`scripts/install-engine.sh`):** Downloads prebuilt static Linux `musl` archives (`x86_64` and `aarch64`) from the immutable `engine-v1.5.1` release (SLSA build provenance attested; `src/`, `Cargo.toml`, and `Cargo.lock` identical to `v1.5.1`) over HTTPS only (`--proto '=https' --tlsv1.2 --proto-redir '=https'`), verifies pinned `TAR_SHA` and `BIN_SHA` digests with `sha256sum -c -` before extraction and atomic install (`install -m 755` + `mv -f`) into `${XDG_DATA_HOME:-$HOME/.local/share}/omarchy-omacom-news/omacomnews-engine`, coordinates concurrent installs via `flock`, supports `--check` and `--ensure`, and writes an atomic version stamp.
+- **Thin engine dispatcher (`bin/omacomnews-engine`):** Resolves the per-user XDG executable path (rejecting relative `XDG_DATA_HOME`), never downloads, exits `127` when missing, and otherwise `exec`s the verified engine.
+- **Multi-arch static engine release workflow (`.github/workflows/release-engine.yml`):** Builds deterministic `x86_64-unknown-linux-musl` and `aarch64-unknown-linux-musl` tarballs on `ubuntu-24.04` and `ubuntu-24.04-arm`, verifies static linkage, generates `SHA256SUMS.txt` and `omacomnews-engine-linux-executables.sha256`, attaches GitHub Actions SLSA build provenance (`actions/attest-build-provenance`), and publishes draft-first with `make_latest=false`.
+- **Installer test suite (`tests/test-installer.sh`):** Verifies happy path, `--check` idempotency, tampered archive/binary rejection, unsupported architecture exit code `2`, concurrent installs, timeout cleanup (`124`), dispatcher exit code `127`, stale-hash upgrade overwrite, and `omacomnews-status` default vs `--json` forwarding in CI.
+
+### Changed
+- **QML setup lifecycle (`Panel.qml` & `qml/MainWindow.qml`):** Run `scripts/install-engine.sh --ensure` via `/usr/bin/timeout --kill-after=5 180 /bin/sh` on first load, gate all engine launches and the 30-second refresh `Timer` on `engineReady === true`, invoke `bin/omacomnews-engine` via `/bin/sh -c 'exec "$@"'` so missing binaries reliably emit `exitCode === 127` and clear `engineReady` (enabling **Retry** even with cached articles), stop `setupProc` in `Component.onDestruction`, and bump `pluginVersion` to `1.5.1`.
+- **Documentation (`README.md`, `README.tr.md`):** Document `omarchy plugin add https://github.com/ozdil/omarchy-omacom-news.git --enable` as the complete installation command, remove Rust toolchain requirements for end users, document automatic first-use SHA-256 verification and uninstall cleanup, and organize contributor commands under `## Development`.
+- **CI (`.github/workflows/ci.yml`):** Extend `shellcheck` to cover `bin/omacomnews-engine`, `scripts/install-engine.sh`, and `tests/test-installer.sh`, and run `tests/test-installer.sh`.
+
+### Fixed
+- **Wrapper scripts (`omacomnews-status`, `omacomnews-dashboard`):** Removed automatic source-build fallback (`cargo build`) from both scripts in favor of `scripts/install-engine.sh --ensure` (keeping `${DIR}/omacomnews-engine` fallback for `PKGBUILD` installs), fixed `omacomnews-status` hardcoding `--status "$@"` so `omacomnews-status --json` returns `NewsState`, and removed `.cargo/bin` and obsolete Cargo/Rust build variables from `omacomnews-dashboard` while preserving `env -i` and loader/shell injection checks.
+
 ## [1.5.0] - 2026-12-29
 
 ### Fixed
