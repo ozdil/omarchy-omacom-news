@@ -1,0 +1,182 @@
+name: Release Engine
+
+on:
+  push:
+    tags:
+      - 'engine-v*'
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: Build static engine (${{ matrix.arch }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            target: x86_64-unknown-linux-musl
+            runs_on: ubuntu-24.04
+            file_arch: x86-64
+          - arch: aarch64
+            target: aarch64-unknown-linux-musl
+            runs_on: ubuntu-24.04-arm
+            file_arch: ARM aarch64
+    runs-on: ${{ matrix.runs_on }}
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    env:
+      ARCH: ${{ matrix.arch }}
+      TARGET: ${{ matrix.target }}
+      EXPECTED_FILE_ARCH: ${{ matrix.file_arch }}
+      CARGO_TERM_COLOR: never
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install musl toolchain and Rust target
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends musl-tools
+          rustup target add "$TARGET"
+
+      - name: Verify version and tag alignment
+        run: |
+          set -euo pipefail
+          CARGO_VER="$(awk -F'"' '/^version = / { print $2; exit }' Cargo.toml)"
+          test -n "$CARGO_VER"
+          if [ "${GITHUB_REF_TYPE:-}" = "tag" ]; then
+            TAG_VER="${GITHUB_REF_NAME#engine-v}"
+            test "$TAG_VER" = "$CARGO_VER"
+          fi
+          echo "ENGINE_VER=$CARGO_VER" >> "$GITHUB_ENV"
+
+      - name: Run unit tests for target
+        run: cargo test --locked --target "$TARGET"
+
+      - name: Build static release binary
+        run: cargo build --release --locked --target "$TARGET"
+
+      - name: Verify static ELF and package deterministically
+        run: |
+          set -euo pipefail
+          BIN="target/${TARGET}/release/omacomnews-engine"
+          test -x "$BIN"
+          FILE_OUT="$(file "$BIN")"
+          echo "$FILE_OUT"
+          echo "$FILE_OUT" | grep -q 'statically linked'
+          echo "$FILE_OUT" | grep -q "$EXPECTED_FILE_ARCH"
+          if LDD_OUT="$(ldd "$BIN" 2>&1)"; then
+            echo "$LDD_OUT"
+            echo "$LDD_OUT" | grep -vq 'libc\.so'
+          else
+            echo "$LDD_OUT"
+            echo "$LDD_OUT" | grep -qE 'not a dynamic executable|statically linked'
+          fi
+
+          mkdir -p stage dist
+          install -m 755 "$BIN" "stage/omacomnews-engine"
+          ARCHIVE="omacomnews-engine-${ENGINE_VER}-linux-${ARCH}.tar.gz"
+          tar --sort=name --mtime='UTC 1970-01-01' --owner=0 --group=0 --numeric-owner \
+            -C stage -cf - omacomnews-engine | gzip -n > "dist/${ARCHIVE}"
+          (cd dist && sha256sum "$ARCHIVE" > "tar-${ARCH}.sha256")
+          BIN_DIGEST="$(sha256sum stage/omacomnews-engine | awk '{print $1}')"
+          printf '%s  omacomnews-engine-linux-%s\n' "$BIN_DIGEST" "$ARCH" > "dist/bin-${ARCH}.sha256"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: engine-dist-${{ matrix.arch }}
+          path: dist/*
+          if-no-files-found: error
+
+  publish:
+    name: Attest and publish engine release
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/engine-v')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      TAG: ${{ github.ref_name }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: engine-dist-*
+          path: dist
+          merge-multiple: true
+
+      - name: Assemble and verify checksum manifests
+        run: |
+          set -euo pipefail
+          VER="${TAG#engine-v}"
+          CARGO_VER="$(awk -F'"' '/^version = / { print $2; exit }' Cargo.toml)"
+          test "$VER" = "$CARGO_VER"
+          echo "ENGINE_VER=$VER" >> "$GITHUB_ENV"
+
+          for arch in x86_64 aarch64; do
+            test -s "dist/omacomnews-engine-${VER}-linux-${arch}.tar.gz"
+            test -s "dist/tar-${arch}.sha256"
+            test -s "dist/bin-${arch}.sha256"
+          done
+
+          LC_ALL=C sort -k2 dist/tar-x86_64.sha256 dist/tar-aarch64.sha256 > dist/SHA256SUMS.txt
+          LC_ALL=C sort -k2 dist/bin-x86_64.sha256 dist/bin-aarch64.sha256 > dist/omacomnews-engine-linux-executables.sha256
+          (cd dist && sha256sum -c SHA256SUMS.txt)
+          cat dist/SHA256SUMS.txt
+          cat dist/omacomnews-engine-linux-executables.sha256
+
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: dist/*.tar.gz
+
+      - name: Create draft release, upload assets, and publish (non-latest)
+        run: |
+          set -euo pipefail
+          BODY="$(printf 'Immutable prebuilt static Linux engine release backing OmaNews `v%s`.\n\n- Targets: `x86_64-unknown-linux-musl` and `aarch64-unknown-linux-musl`\n- Source commit: `%s`\n- Provenance: signed GitHub Actions SLSA build attestation (`gh attestation verify <tarball> --repo %s`)\n- Checksums: `SHA256SUMS.txt` (archives) and `omacomnews-engine-linux-executables.sha256` (extracted binaries)\n' "$ENGINE_VER" "$GITHUB_SHA" "$GITHUB_REPOSITORY")"
+
+          RELEASE_ID="$(gh api -X POST "repos/${GITHUB_REPOSITORY}/releases" \
+            -f tag_name="$TAG" \
+            -f target_commitish="$GITHUB_SHA" \
+            -f name="omacomnews-engine v${ENGINE_VER}" \
+            -f body="$BODY" \
+            -F draft=true \
+            -F prerelease=false \
+            -f make_latest=false \
+            --jq '.id')"
+          test -n "$RELEASE_ID"
+
+          gh release upload "$TAG" \
+            "dist/omacomnews-engine-${ENGINE_VER}-linux-x86_64.tar.gz" \
+            "dist/omacomnews-engine-${ENGINE_VER}-linux-aarch64.tar.gz" \
+            "dist/SHA256SUMS.txt" \
+            "dist/omacomnews-engine-linux-executables.sha256" \
+            --repo "$GITHUB_REPOSITORY"
+
+          ASSET_COUNT="$(gh api "repos/${GITHUB_REPOSITORY}/releases/${RELEASE_ID}/assets" --jq 'length')"
+          test "$ASSET_COUNT" -eq 4
+          ZERO_COUNT="$(gh api "repos/${GITHUB_REPOSITORY}/releases/${RELEASE_ID}/assets" --jq '[.[] | select(.size == 0)] | length')"
+          test "$ZERO_COUNT" -eq 0
+
+          gh api -X PATCH "repos/${GITHUB_REPOSITORY}/releases/${RELEASE_ID}" \
+            -F draft=false \
+            -f make_latest=false >/dev/null
+
+          LATEST_TAG="$(gh api "repos/${GITHUB_REPOSITORY}/releases/latest" --jq '.tag_name')"
+          echo "Published ${TAG}; latest release remains ${LATEST_TAG}"
+          test "$LATEST_TAG" != "$TAG"
