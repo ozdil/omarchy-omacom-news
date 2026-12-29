@@ -72,14 +72,14 @@ jobs:
           test -x "$BIN"
           FILE_OUT="$(file "$BIN")"
           echo "$FILE_OUT"
-          echo "$FILE_OUT" | grep -q 'statically linked'
+          echo "$FILE_OUT" | grep -qE 'statically linked|static-pie linked'
           echo "$FILE_OUT" | grep -q "$EXPECTED_FILE_ARCH"
           if LDD_OUT="$(ldd "$BIN" 2>&1)"; then
             echo "$LDD_OUT"
             echo "$LDD_OUT" | grep -vq 'libc\.so'
           else
             echo "$LDD_OUT"
-            echo "$LDD_OUT" | grep -qE 'not a dynamic executable|statically linked'
+            echo "$LDD_OUT" | grep -qE 'not a dynamic executable|statically linked|static-pie'
           fi
 
           mkdir -p stage dist
